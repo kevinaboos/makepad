@@ -311,6 +311,13 @@ pub(crate) fn resize_edge_cursor(
 
 /// State for tracking keyboard key repeat.
 struct KeyRepeatState {
+    /// The evdev keycode of the physical key being repeated.
+    ///
+    /// A key's release is matched to its press by this code, not by `key_code`,
+    /// because `key_code` comes from the key's keysym, which depends on the modifiers.
+    /// E.g., Shift+Minus gives `underscore` (`KeyCode::Unknown`), but if Shift is
+    /// released before Minus, the release gives `minus` (`KeyCode::Minus`).
+    key: u32,
     key_code: KeyCode,
     text: String,
     /// True while waiting for the initial delay; false during steady-state repeat.
@@ -453,6 +460,9 @@ pub(crate) struct WaylandState {
     key_repeat_delay: i32,
     /// Currently repeating key state, if any.
     key_repeat: Option<KeyRepeatState>,
+    /// The keys that are pressed now, as their evdev keycodes and the `KeyCode`s
+    /// that their `KeyDown`s reported, so that each key's `KeyUp` reports the same one.
+    pressed_keys: Vec<(u32, KeyCode)>,
 }
 
 impl WaylandState {
@@ -527,6 +537,7 @@ impl WaylandState {
             key_repeat_rate: 25,
             key_repeat_delay: 600,
             key_repeat: None,
+            pressed_keys: Vec::new(),
         }
     }
 
@@ -1519,6 +1530,8 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandState {
                 // Cancel any active key repeat when keyboard focus is lost
                 state.timers.stop_timer(KEY_REPEAT_TIMER_ID);
                 state.key_repeat = None;
+                // We won't receive the releases of keys that are still pressed.
+                state.pressed_keys.clear();
 
                 state.keyboard_serial = Some(serial);
                 state.flush_pending_clipboard_copy(qhandle, serial);
@@ -1560,6 +1573,8 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandState {
                                 } else {
                                     return;
                                 };
+                            state.pressed_keys.retain(|&(k, _)| k != key);
+                            state.pressed_keys.push((key, key_code));
 
                             let primary_mod = state.modifiers.control || state.modifiers.logo;
                             if primary_mod {
@@ -1612,6 +1627,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandState {
                             if should_repeat && state.key_repeat_rate > 0 {
                                 state.timers.stop_timer(KEY_REPEAT_TIMER_ID);
                                 state.key_repeat = Some(KeyRepeatState {
+                                    key,
                                     key_code,
                                     text: text_str,
                                     in_initial_delay: true,
@@ -1623,26 +1639,35 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandState {
                             }
                         }
                         wl_keyboard::KeyState::Released => {
-                            if let Some(xkb_state) = state.xkb_state.as_mut() {
-                                let key_code = xkb_state.keycode_to_makepad_keycode(key + 8);
-
-                                // Stop key repeat if this is the key being repeated
-                                if state
-                                    .key_repeat
-                                    .as_ref()
-                                    .is_some_and(|r| r.key_code == key_code)
-                                {
-                                    state.timers.stop_timer(KEY_REPEAT_TIMER_ID);
-                                    state.key_repeat = None;
-                                }
-
-                                state.do_callback(XlibEvent::KeyUp(KeyEvent {
-                                    key_code,
-                                    is_repeat: false,
-                                    modifiers: state.modifiers,
-                                    time: state.time_now(),
-                                }));
+                            // Stop key repeat if this is the key being repeated.
+                            // Match the physical key: its `KeyCode` may have changed since
+                            // its press, see `KeyRepeatState::key`.
+                            if state.key_repeat.as_ref().is_some_and(|r| r.key == key) {
+                                state.timers.stop_timer(KEY_REPEAT_TIMER_ID);
+                                state.key_repeat = None;
                             }
+
+                            // Report the `KeyCode` that this key's `KeyDown` reported,
+                            // falling back to its current one if we didn't see its press.
+                            let pressed_key_code = state
+                                .pressed_keys
+                                .iter()
+                                .position(|&(k, _)| k == key)
+                                .map(|i| state.pressed_keys.swap_remove(i).1);
+                            let key_code = match (pressed_key_code, state.xkb_state.as_ref()) {
+                                (Some(key_code), _) => key_code,
+                                (None, Some(xkb_state)) => {
+                                    xkb_state.keycode_to_makepad_keycode(key + 8)
+                                }
+                                (None, None) => return,
+                            };
+
+                            state.do_callback(XlibEvent::KeyUp(KeyEvent {
+                                key_code,
+                                is_repeat: false,
+                                modifiers: state.modifiers,
+                                time: state.time_now(),
+                            }));
                         }
                         _ => {}
                     };
