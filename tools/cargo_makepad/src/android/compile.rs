@@ -1,3 +1,6 @@
+use super::manifest_merge::{
+    check_makepad_classes, collect_manifest_requests, merge_manifest_requests, ManifestRequest,
+};
 use super::sdk::{AndroidSDKUrls, BUILD_TOOLS_DIR, BUNDLETOOL_JAR_REL, PLATFORMS_DIR};
 use crate::android::{AndroidConfig, AndroidTarget, AndroidVariant, HostOs, ManifestArgs};
 use crate::font_assets::{is_font_path, remove_existing_fonts, FontAssetManifest, FontPackage};
@@ -941,6 +944,8 @@ pub struct PrepareBuildOpts<'a> {
     pub version_code: u32,
     pub version_name: &'a str,
     pub debuggable: bool,
+    /// What the build's dependencies declare in `[package.metadata.android-manifest]`.
+    pub manifest_requests: &'a [ManifestRequest],
 }
 
 /// Replace `{key}` placeholders in a custom AndroidManifest template with the
@@ -1045,6 +1050,8 @@ fn prepare_build(opts: &PrepareBuildOpts<'_>) -> Result<BuildPaths, String> {
     } else {
         opts.variant.manifest_xml(&manifest_args)
     };
+    let manifest_xml = merge_manifest_requests(&manifest_xml, opts.manifest_requests)?;
+    check_makepad_classes(&manifest_xml, &MAKEPAD_JAVA_CLASSES)?;
     let manifest_file = tmp_dir.join("AndroidManifest.xml");
     write_text(&manifest_file, &manifest_xml)?;
 
@@ -1110,6 +1117,30 @@ fn build_r_class(
     Ok(())
 }
 
+/// The classes in `src/android/java/dev/makepad/android`, each in its own `.java` file, which
+/// every APK and AAB ships.
+const MAKEPAD_JAVA_CLASSES: [&str; 19] = [
+    "MakepadNative",
+    "MakepadActivity",
+    "MakepadInputConnection",
+    "MakepadNetwork",
+    "MakepadSpeech",
+    "MakepadSocketStream",
+    "MakepadWebSocket",
+    "MakepadWebSocketReader",
+    "ByteArrayMediaDataSource",
+    "VideoPlayer",
+    "VideoPlayerRunnable",
+    "OesDecodeSurface",
+    "H264Encoder",
+    "MakepadFileProvider",
+    "MakepadReceiver",
+    "MakepadIntentActivity",
+    "MakepadKeepAliveService",
+    "MakepadJobService",
+    "MakepadBackground",
+];
+
 fn compile_java(
     sdk_dir: &Path,
     build_paths: &BuildPaths,
@@ -1128,25 +1159,14 @@ fn compile_java(
     let makepad_java_classes_dir = &cargo_manifest_dir
         .join("src/android/java/")
         .join(makepad_package_path);
-    let java_sources = vec![
-        r_class_path.clone(),
-        makepad_java_classes_dir.join("MakepadNative.java"),
-        makepad_java_classes_dir.join("MakepadActivity.java"),
-        makepad_java_classes_dir.join("MakepadInputConnection.java"),
-        makepad_java_classes_dir.join("MakepadNetwork.java"),
-        makepad_java_classes_dir.join("MakepadSpeech.java"),
-        makepad_java_classes_dir.join("MakepadSocketStream.java"),
-        makepad_java_classes_dir.join("MakepadWebSocket.java"),
-        makepad_java_classes_dir.join("MakepadWebSocketReader.java"),
-        makepad_java_classes_dir.join("ByteArrayMediaDataSource.java"),
-        makepad_java_classes_dir.join("VideoPlayer.java"),
-        makepad_java_classes_dir.join("VideoPlayerRunnable.java"),
-        makepad_java_classes_dir.join("OesDecodeSurface.java"),
-        makepad_java_classes_dir.join("H264Encoder.java"),
-        makepad_java_classes_dir.join("MakepadFileProvider.java"),
-        build_paths.java_file.clone(),
-        build_paths.xr_file.clone(),
-    ];
+    let mut java_sources = vec![r_class_path];
+    java_sources.extend(
+        MAKEPAD_JAVA_CLASSES
+            .iter()
+            .map(|class| makepad_java_classes_dir.join(format!("{class}.java"))),
+    );
+    java_sources.push(build_paths.java_file.clone());
+    java_sources.push(build_paths.xr_file.clone());
 
     let mut hasher = DefaultHasher::new();
     for source in &java_sources {
@@ -2544,6 +2564,9 @@ pub fn build_aab(
         }
     }
 
+    // Read before the Rust build, so a bad declaration fails right away.
+    let manifest_requests =
+        collect_manifest_requests(build_crate, android_targets[0].toolchain(), args)?;
     let font_manifest = rust_build(
         sdk_dir,
         host_os,
@@ -2568,6 +2591,7 @@ pub fn build_aab(
         version_code: resolved.version_code,
         version_name: &resolved.version_name,
         debuggable: false,
+        manifest_requests: &manifest_requests,
     };
     let build_paths = prepare_build(&prep_opts)?;
     let aab_paths = prepare_aab_paths(build_crate, &resolved.app_label)?;
@@ -2706,6 +2730,9 @@ pub fn build(
         }
     }
 
+    // Read before the Rust build, so a bad declaration fails right away.
+    let manifest_requests =
+        collect_manifest_requests(build_crate, android_targets[0].toolchain(), args)?;
     let font_manifest = rust_build(
         sdk_dir,
         host_os,
@@ -2731,6 +2758,7 @@ pub fn build(
         version_code: resolved.version_code,
         version_name: &resolved.version_name,
         debuggable,
+        manifest_requests: &manifest_requests,
     };
     let build_paths = prepare_build(&prep_opts)?;
 

@@ -1,5 +1,5 @@
 use crate::makepad_shell::*;
-use makepad_micro_serde::{DeJson, DeJsonErr, DeJsonState};
+use makepad_micro_serde::{DeJson, DeJsonErr, DeJsonState, JsonValue};
 use makepad_toml_parser::{parse_toml, Toml};
 use std::{
     collections::HashMap,
@@ -321,6 +321,168 @@ pub fn get_crate_dep_dirs(
     dependencies
 }
 
+/// A package a build links, with its `[package.metadata]` table as cargo read it.
+pub struct LinkedPackage {
+    pub name: String,
+    metadata: Option<JsonValue>,
+}
+
+impl LinkedPackage {
+    /// The lists of strings under `keys` in this package's `[package.metadata.<table>]`, or
+    /// `None` if it has no such table. An unknown key or a value of another shape fails.
+    pub fn metadata_lists<const N: usize>(
+        &self,
+        table: &str,
+        keys: [&str; N],
+    ) -> Result<Option<[Vec<String>; N]>, String> {
+        let name = &self.name;
+        let Some(value) = self.metadata.as_ref().and_then(|metadata| metadata.key(table)) else {
+            return Ok(None);
+        };
+        let Some(entries) = value.object() else {
+            return Err(format!("`{name}`'s [package.metadata.{table}] must be a table"));
+        };
+        let mut lists = std::array::from_fn(|_| Vec::new());
+        for (key, value) in entries {
+            let Some(index) = keys.iter().position(|known| known == key) else {
+                return Err(format!(
+                    "`{name}`'s [package.metadata.{table}] has `{key}`, which this cargo-makepad doesn't support (known: {})",
+                    keys.join(", ")
+                ));
+            };
+            let list = value.as_array().and_then(|items| {
+                items
+                    .iter()
+                    .map(|item| item.as_str().map(str::to_string))
+                    .collect::<Option<Vec<_>>>()
+            });
+            let Some(list) = list else {
+                return Err(format!(
+                    "`{name}`'s [package.metadata.{table}] `{key}` must be a list of strings"
+                ));
+            };
+            lists[index] = list;
+        }
+        Ok(Some(lists))
+    }
+}
+
+/// Every package `build_crate` links into a build for `target`, resolved with the build's own
+/// feature flags. Build and dev dependencies and proc macros only run on the host, so they're left out.
+pub fn get_linked_packages(
+    build_crate: &str,
+    target: &str,
+    args: &[String],
+) -> Result<Vec<LinkedPackage>, String> {
+    let cwd = std::env::current_dir()
+        .map_err(|err| format!("Unable to determine current directory: {err}"))?;
+    let features = get_features_from_args(args);
+    let target_arg = format!("--target={target}");
+    let mut tree_args = vec![
+        "tree",
+        "--color",
+        "never",
+        "--prefix",
+        "none",
+        "--format",
+        "{p}",
+        "--edges",
+        "normal,no-proc-macro",
+        "-p",
+        build_crate,
+        &target_arg,
+    ];
+    tree_args.extend(features.iter().map(String::as_str));
+    let tree = cargo_stdout(&cwd, &tree_args)?;
+
+    let platform_arg = format!("--filter-platform={target}");
+    let mut metadata_args = vec!["metadata", "--format-version", "1", &platform_arg];
+    metadata_args.extend(features.iter().map(String::as_str));
+    let mut packages = CargoMetadata::deserialize_json_lenient(&cargo_stdout(&cwd, &metadata_args)?)
+        .map_err(|err| format!("Unable to parse cargo metadata: {err:?}"))?
+        .packages;
+
+    let mut linked = Vec::new();
+    let mut is_linked = vec![false; packages.len()];
+    for line in tree.lines() {
+        // Each line is `name vX.Y.Z`, then `(dir)` for a path package or `(url)` for a git one,
+        // then `(*)` if its dependencies were listed further up.
+        let line = line.trim();
+        let line = line.strip_suffix(" (*)").unwrap_or(line);
+        let mut parts = line.splitn(3, ' ');
+        let (Some(name), Some(version)) = (parts.next(), parts.next().and_then(|v| v.strip_prefix('v')))
+        else {
+            continue;
+        };
+        let mut candidates: Vec<usize> = (0..packages.len())
+            .filter(|&i| {
+                packages[i].name == name && packages[i].version.as_deref() == Some(version)
+            })
+            .collect();
+        // Two copies of one version can only be told apart by a path package's directory.
+        let dir = parts.next().and_then(|source| source.strip_prefix('(')?.strip_suffix(')'));
+        if let Some(dir) = dir.filter(|_| candidates.len() > 1) {
+            let in_dir: Vec<usize> = candidates
+                .iter()
+                .copied()
+                .filter(|&i| {
+                    packages[i]
+                        .manifest_path
+                        .as_deref()
+                        .and_then(|manifest| Path::new(manifest).parent())
+                        == Some(Path::new(dir))
+                })
+                .collect();
+            if !in_dir.is_empty() {
+                candidates = in_dir;
+            }
+        }
+        if candidates.is_empty() {
+            return Err(format!(
+                "cargo metadata doesn't list {name} v{version}, which `cargo tree` says {build_crate} links for {target}"
+            ));
+        }
+        for i in candidates {
+            if !is_linked[i] {
+                is_linked[i] = true;
+                linked.push(LinkedPackage {
+                    name: packages[i].name.clone(),
+                    metadata: packages[i].metadata.take(),
+                });
+            }
+        }
+    }
+    Ok(linked)
+}
+
+/// Runs cargo in `cwd` and returns what it printed to stdout.
+fn cargo_stdout(cwd: &Path, args: &[&str]) -> Result<String, String> {
+    let output = Command::new("cargo")
+        .args(args)
+        .current_dir(cwd)
+        .output()
+        .map_err(|err| format!("Unable to run cargo {}: {err}", args[0]))?;
+    if !output.status.success() {
+        return Err(format!(
+            "cargo {} failed: {}",
+            args[0],
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    String::from_utf8(output.stdout)
+        .map_err(|err| format!("cargo {} returned invalid UTF-8: {err}", args[0]))
+}
+
+/// Whether `name` can go as is into a manifest attribute or a tool's arguments: ASCII letters,
+/// digits, `.`, `_` and `-`, and not starting with `-`.
+pub fn is_plain_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('-')
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
 /// Result of reading Cargo.toml metadata that's relevant to Android packaging.
 /// All fields are optional — callers fall back to CLI flags / built-in defaults.
 #[derive(Debug, Default, Clone)]
@@ -426,9 +588,11 @@ struct CargoMetadata {
 #[derive(DeJson)]
 struct CargoMetadataPackage {
     name: String,
+    version: Option<String>,
     manifest_path: Option<String>,
     default_run: Option<String>,
     targets: Vec<CargoMetadataTarget>,
+    metadata: Option<JsonValue>,
 }
 
 #[derive(DeJson)]
@@ -747,6 +911,30 @@ pub fn get_target_from_args(args: &[String]) -> Option<String> {
         i += 1;
     }
     None
+}
+
+/// The feature flags among a build's cargo args, so other cargo commands resolve what it resolves.
+pub fn get_features_from_args(args: &[String]) -> Vec<String> {
+    let mut features = Vec::new();
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            // Everything after `--` goes to rustc.
+            "--" => break,
+            "--all-features" | "--no-default-features" => features.push(arg.clone()),
+            "--features" | "-F" => {
+                features.extend(args.next().map(|list| format!("--features={list}")));
+            }
+            _ => {
+                let list = arg.strip_prefix("--features=").or_else(|| {
+                    arg.strip_prefix("-F")
+                        .map(|list| list.strip_prefix('=').unwrap_or(list))
+                });
+                features.extend(list.map(|list| format!("--features={list}")));
+            }
+        }
+    }
+    features
 }
 
 pub fn get_profile_from_args(args: &[String]) -> String {
