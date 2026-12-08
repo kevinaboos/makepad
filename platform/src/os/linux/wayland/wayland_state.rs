@@ -46,6 +46,7 @@ use wayland_protocols::{
     },
     xdg::{
         self,
+        activation::v1::client::{xdg_activation_token_v1, xdg_activation_v1},
         decoration::zv1::client::{zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1},
         shell::client::{xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base},
         toplevel_icon::v1::client::{xdg_toplevel_icon_manager_v1, xdg_toplevel_icon_v1},
@@ -368,6 +369,7 @@ pub(crate) struct WaylandState {
     pub(crate) decoration_manager: Option<zxdg_decoration_manager_v1::ZxdgDecorationManagerV1>,
     pub(crate) palette_manager: Option<OrgKdeKwinServerDecorationPaletteManager>,
     pub(crate) icon_manager: Option<xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1>,
+    pub(crate) activation: Option<xdg_activation_v1::XdgActivationV1>,
     pub(crate) windows: Vec<WaylandWindow>,
     pub(crate) popups: Vec<WaylandPopupWindow>,
     pub(crate) pointer_window: Option<WindowId>,
@@ -491,6 +493,7 @@ impl WaylandState {
             decoration_manager: None,
             palette_manager: None,
             icon_manager: None,
+            activation: None,
             scale_manager: None,
             viewporter: None,
             windows: Vec::new(),
@@ -569,6 +572,14 @@ impl WaylandState {
                     .find(|win| win.window_id == window_id)
                     .map(|win| win.xdg_surface.clone())
             })
+    }
+
+    /// Asks the compositor to bring a toplevel forward with an xdg-activation `token`.
+    pub(crate) fn activate_window(&self, window_id: WindowId, token: String) {
+        let window = self.windows.iter().find(|w| w.window_id == window_id);
+        if let (Some(activation), Some(window)) = (self.activation.as_ref(), window) {
+            activation.activate(token, &window.base_surface);
+        }
     }
 
     fn clear_resize_edge(&mut self, force_cursor_update: bool) {
@@ -796,6 +807,11 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WaylandState {
                         (),
                     );
                     state.icon_manager = Some(icon_manager);
+                }
+                "xdg_activation_v1" => {
+                    let activation = wl_registry
+                        .bind::<xdg_activation_v1::XdgActivationV1, _, _>(name, 1, qhandle, ());
+                    state.activation = Some(activation);
                 }
                 "zwp_text_input_manager_v3" => {
                     let text_input_manager = wl_registry
@@ -2156,6 +2172,23 @@ impl Dispatch<wp_cursor_shape_manager_v1::WpCursorShapeManagerV1, ()> for Waylan
     }
 }
 
+impl Dispatch<xdg_activation_token_v1::XdgActivationTokenV1, WindowId> for WaylandState {
+    fn event(
+        state: &mut Self,
+        request: &xdg_activation_token_v1::XdgActivationTokenV1,
+        event: xdg_activation_token_v1::Event,
+        window_id: &WindowId,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_activation_token_v1::Event::Done { token } = event {
+            state.activate_window(*window_id, token);
+            request.destroy();
+        }
+    }
+}
+
+delegate_noop!(WaylandState: ignore xdg_activation_v1::XdgActivationV1);
 delegate_noop!(WaylandState: ignore wp_viewport::WpViewport);
 delegate_noop!(WaylandState: ignore wp_viewporter::WpViewporter);
 delegate_noop!(WaylandState: ignore wl_surface::WlSurface);

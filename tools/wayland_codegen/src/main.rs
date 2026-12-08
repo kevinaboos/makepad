@@ -183,6 +183,16 @@ fn generate_xdg(protocols: &Path) -> io::Result<String> {
         8,
     ));
     out.push_str("    }\n");
+    out.push_str("}\n\n");
+
+    out.push_str("#[cfg(feature = \"staging\")]\n");
+    out.push_str("pub mod activation {\n");
+    out.push_str("    pub mod v1 {\n");
+    out.push_str(&indent(
+        &generate_client_module(&protocols.join("staging/xdg-activation/xdg-activation-v1.xml"), &[])?,
+        8,
+    ));
+    out.push_str("    }\n");
     out.push_str("}\n");
 
     Ok(out)

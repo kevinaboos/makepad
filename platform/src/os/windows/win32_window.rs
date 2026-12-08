@@ -184,6 +184,13 @@ unsafe fn SetWindowTextW(hwnd: HWND, lpstring: PCWSTR) -> windows_core::BOOL {
     unsafe { SetWindowTextW(hwnd, lpstring) }
 }
 
+// Not in the vendored bindings either.
+#[inline]
+unsafe fn SetForegroundWindow(hwnd: HWND) -> windows_core::BOOL {
+    windows_core::link!("user32.dll" "system" fn SetForegroundWindow(hwnd : HWND) -> windows_core::BOOL);
+    unsafe { SetForegroundWindow(hwnd) }
+}
+
 /*
 // Copied from Microsoft so it refers to the right IDropTarget
 #[allow(non_snake_case)]
@@ -603,7 +610,10 @@ impl Win32Window {
             hwnd,
         }
         .into();
-        unsafe { RegisterDragDrop(hwnd, &drop_target).unwrap() };
+        // This fails when `Win32App::new` couldn't initialize OLE, which only costs drops.
+        if let Err(error) = unsafe { RegisterDragDrop(hwnd, &drop_target) } {
+            crate::error!("RegisterDragDrop failed ({error}); this window won't take drops");
+        }
 
         Win32Window {
             window_id,
@@ -1461,6 +1471,24 @@ impl Win32Window {
     pub fn minimize(&self) {
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_MINIMIZE);
+        }
+    }
+
+    /// Un-minimizes the window; one minimized from maximized comes back maximized.
+    pub fn deminiaturize(&self) {
+        // SW_RESTORE would also un-maximize a window that isn't minimized.
+        if self.is_iconic() {
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_RESTORE);
+            }
+        }
+    }
+
+    /// If Windows refuses us the foreground, it flashes our taskbar button instead.
+    pub fn activate(&self) {
+        self.deminiaturize();
+        unsafe {
+            let _ = SetForegroundWindow(self.hwnd);
         }
     }
 

@@ -445,8 +445,11 @@ impl Win32App {
             RegisterClassExW(&class);
             let _ = IsGUIThread(true);
 
-            // initialize COM using OleInitialize to allow Drag&Drop and other shell features
-            OleInitialize(None).unwrap();
+            // `AppMain::init_process` might have put this thread in another COM apartment,
+            // and then all we lose is drag and drop.
+            if let Err(error) = OleInitialize(None) {
+                error!("OleInitialize failed ({error}); drag and drop won't work");
+            }
         }
 
         let win32_app = Win32App {

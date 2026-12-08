@@ -1,5 +1,6 @@
 use {
     crate::{
+        background_launch::{self, BackgroundLaunchStep},
         cx::*,
         cx_api::{CxOsApi, CxOsOp, OpenUrlInPlace},
         draw_pass::CxDrawPassParent,
@@ -67,8 +68,14 @@ impl Cx {
                 cx.win32_event_callback(event, &mut d3d11_cx, &mut d3d11_windows)
             }
         }));
-        cx.borrow_mut().call_event_handler(&Event::Startup);
-        cx.borrow_mut().redraw_all();
+        // COM adds -Embedding when it starts us as a local server, so there's no window until
+        // the app asks for one. The signal poll below keeps running without a window.
+        let is_com_server_launch = std::env::args_os().skip(1).any(|arg| {
+            arg.eq_ignore_ascii_case("-Embedding") || arg.eq_ignore_ascii_case("/Embedding")
+        });
+        if background_launch::begin(is_com_server_launch) {
+            cx.borrow_mut().start_ui();
+        }
         // The 8 ms signal-poll heartbeat. This used to be armed TWICE — once as
         // `start_timer(0, 0.008, true)` (which maps id 0 onto a SignalPoll timer)
         // and once here — so every idle tick ran the whole signal/action/network
@@ -116,12 +123,20 @@ impl Cx {
                 }
                 //paint_dirty = true;
                 self.call_event_handler(&Event::WindowGotFocus(window_id));
+                self.on_window_focus_changed(window_id, true);
             }
             Win32Event::WindowLostFocus(window_id) => {
                 self.call_event_handler(&Event::WindowLostFocus(window_id));
+                self.on_window_focus_changed(window_id, false);
             }
             Win32Event::PopupDismissed(event) => {
+                // A popup that loses activation reports this instead of `WindowLostFocus`.
+                let lost_focus = matches!(event.reason, PopupDismissReason::FocusLost);
+                let window_id = event.window_id;
                 self.call_event_handler(&Event::PopupDismissed(event));
+                if lost_focus {
+                    self.on_window_focus_changed(window_id, false);
+                }
             }
             Win32Event::WindowResizeLoopStart(window_id) => {
                 if let Some(window) = d3d11_windows.iter_mut().find(|w| w.window_id == window_id) {
@@ -199,6 +214,7 @@ impl Cx {
                     || self.windows[window_id].is_created;
                 let title = self.windows[window_id].create_title.clone();
                 self.call_event_handler(&Event::WindowClosed(wc));
+                self.on_window_focus_changed(window_id, false);
                 // Remove the window; tolerate CxOsOp::CloseWindow having removed it already.
                 self.windows[window_id].is_created = false;
                 if user_closed {
@@ -388,6 +404,13 @@ impl Cx {
                 let ui_signal = SignalToUI::check_and_clear_ui_signal();
                 if internal_signal || ui_signal {
                     self.handle_termination_signal();
+                    // The drain below creates the new UI's window, or turns the quit into an exit.
+                    match background_launch::take_step() {
+                        Some(BackgroundLaunchStep::StartUi) => self.start_ui(),
+                        Some(BackgroundLaunchStep::Quit) => self.quit(),
+                        None => {}
+                    }
+                    self.flush_app_active_change();
                     self.handle_media_signals();
                     self.handle_script_signals();
                 }
@@ -1071,7 +1094,24 @@ impl Cx {
                         window.win32_window.minimize();
                     }
                 }
-                CxOsOp::Deminiaturize(_window_id) => todo!(),
+                CxOsOp::Deminiaturize(window_id) => {
+                    if let Some(window) =
+                        d3d11_windows.iter_mut().find(|w| w.window_id == window_id)
+                    {
+                        window.win32_window.deminiaturize();
+                    }
+                }
+                CxOsOp::ActivateWindow { window_id, .. } => {
+                    if let Some(window) =
+                        d3d11_windows.iter_mut().find(|w| w.window_id == window_id)
+                    {
+                        // A window not revealed yet gets shown and focused by its first present.
+                        let is_hidden_run = std::env::var_os("MAKEPAD_HIDE_WINDOWS").is_some();
+                        if !window.first_draw && !is_hidden_run {
+                            window.win32_window.activate();
+                        }
+                    }
+                }
                 CxOsOp::HideWindow(_window_id) => todo!(),
                 CxOsOp::HideWindowButtons(_) => {}
                 CxOsOp::ShowWindowButtons(_) => {}

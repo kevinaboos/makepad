@@ -117,10 +117,18 @@ impl X11Cx {
                     }
                 }
                 cx.call_event_handler(&Event::WindowGotFocus(window_id));
+                // An uncovered window gets this too, so we only count real keyboard focus.
+                if opengl_windows
+                    .iter()
+                    .any(|w| w.window_id == window_id && w.xlib_window.has_focus)
+                {
+                    cx.on_window_focus_changed(window_id, true);
+                }
             }
             XlibEvent::WindowLostFocus(window_id) => {
                 let mut cx = self.cx.borrow_mut();
                 cx.call_event_handler(&Event::WindowLostFocus(window_id));
+                cx.on_window_focus_changed(window_id, false);
             }
             XlibEvent::WindowGeomChange(mut re) => {
                 // do this here because mac
@@ -153,6 +161,7 @@ impl X11Cx {
 
                 let mut cx = self.cx.borrow_mut();
                 cx.call_event_handler(&Event::WindowClosed(wc));
+                cx.on_window_focus_changed(window_id, false);
                 // lets remove the window from the set
                 cx.windows[window_id].is_created = false;
                 if let Some(index) = opengl_windows.iter().position(|w| w.window_id == window_id) {
@@ -447,6 +456,7 @@ impl X11Cx {
                 }));
             }
             cx.call_event_handler(&Event::WindowClosed(WindowClosedEvent { window_id }));
+            cx.on_window_focus_changed(window_id, false);
             cx.windows[window_id].is_created = false;
             if let Some(xid) = opengl_windows[index].xlib_window.window {
                 unsafe {
@@ -555,6 +565,7 @@ impl X11Cx {
                             cx.call_event_handler(&Event::WindowClosed(WindowClosedEvent {
                                 window_id,
                             }));
+                            cx.on_window_focus_changed(window_id, false);
                             cx.windows[window_id].is_created = false;
                             if let Some(xid) = opengl_windows[index].xlib_window.window {
                                 unsafe {
@@ -577,7 +588,20 @@ impl X11Cx {
                         window.xlib_window.minimize();
                     }
                 }
-                CxOsOp::Deminiaturize(_window_id) => todo!(),
+                CxOsOp::Deminiaturize(window_id) => {
+                    if let Some(window) =
+                        opengl_windows.iter_mut().find(|w| w.window_id == window_id)
+                    {
+                        window.xlib_window.deminiaturize();
+                    }
+                }
+                CxOsOp::ActivateWindow { window_id, activation_token } => {
+                    if let Some(window) =
+                        opengl_windows.iter_mut().find(|w| w.window_id == window_id)
+                    {
+                        window.xlib_window.activate(activation_token.as_deref());
+                    }
+                }
                 CxOsOp::HideWindow(_window_id) => todo!(),
                 CxOsOp::HideWindowButtons(_) => {}
                 CxOsOp::ShowWindowButtons(_) => {}

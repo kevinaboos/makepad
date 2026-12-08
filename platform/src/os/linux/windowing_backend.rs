@@ -290,6 +290,7 @@ impl Cx {
         let ui_signal = SignalToUI::check_and_clear_ui_signal();
         if internal_signal || ui_signal {
             self.handle_termination_signal();
+            self.flush_app_active_change();
             self.handle_media_signals();
             self.handle_script_signals();
         }

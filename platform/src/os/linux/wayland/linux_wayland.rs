@@ -278,10 +278,12 @@ impl WaylandCx {
                     }
                 }
                 cx.call_event_handler(&Event::WindowGotFocus(window_id));
+                cx.on_window_focus_changed(window_id, true);
             }
             XlibEvent::WindowLostFocus(window_id) => {
                 let mut cx = self.cx.borrow_mut();
                 cx.call_event_handler(&Event::WindowLostFocus(window_id));
+                cx.on_window_focus_changed(window_id, false);
             }
             XlibEvent::WindowGeomChange(mut re) => {
                 // do this here because mac
@@ -686,6 +688,7 @@ impl WaylandCx {
             }));
         }
         cx.call_event_handler(&Event::WindowClosed(WindowClosedEvent { window_id }));
+        cx.on_window_focus_changed(window_id, false);
         cx.windows[window_id].is_created = false;
         // The pointer may have been over the window's shadow gutter rather than the
         // window, which leaves no `pointer_window` to match on.
@@ -728,6 +731,7 @@ impl WaylandCx {
 
         let mut cx = self.cx.borrow_mut();
         cx.call_event_handler(&Event::WindowClosed(event));
+        cx.on_window_focus_changed(window_id, false);
         cx.windows[window_id].is_created = false;
         // The pointer may have been over the window's shadow gutter rather than the
         // window, which leaves no `pointer_window` to match on.
@@ -931,7 +935,32 @@ impl WaylandCx {
                         window.toplevel.set_minimized();
                     }
                 }
-                CxOsOp::Deminiaturize(_window_id) => todo!(),
+                // xdg-shell can't un-minimize; activating the window is the way.
+                CxOsOp::Deminiaturize(_window_id) => {}
+                CxOsOp::ActivateWindow { window_id, activation_token: Some(token) } => {
+                    state.activate_window(window_id, token);
+                }
+                CxOsOp::ActivateWindow { window_id, activation_token: None } => {
+                    // No token, so we ask for one from our own last input, like GTK4. A compositor
+                    // that won't grant it marks the window as wanting attention instead.
+                    if let (Some(activation), Some(qhandle)) =
+                        (state.activation.as_ref(), self.qhandle.as_ref())
+                    {
+                        let request = activation.get_activation_token(qhandle, window_id);
+                        if let (Some(serial), Some(seat)) =
+                            (state.keyboard_serial.or(state.pointer_serial), state.seat.as_ref())
+                        {
+                            request.set_serial(serial, seat);
+                        }
+                        let focused = state
+                            .keyboard_window
+                            .and_then(|id| state.windows.iter().find(|w| w.window_id == id));
+                        if let Some(focused) = focused {
+                            request.set_surface(&focused.base_surface);
+                        }
+                        request.commit();
+                    }
+                }
                 CxOsOp::HideWindow(_window_id) => todo!(),
                 CxOsOp::HideWindowButtons(_) => {}
                 CxOsOp::ShowWindowButtons(_) => {}

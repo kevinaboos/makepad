@@ -38,6 +38,8 @@ pub struct XlibWindow {
     pub ime_active: bool,
     pub is_popup: bool,
     pub popup_parent: Option<WindowId>,
+    /// Whether the window has keyboard focus; an uncovered window gets `WindowGotFocus` too.
+    pub has_focus: bool,
 }
 /*
 #[derive(Clone)]
@@ -89,6 +91,7 @@ impl XlibWindow {
             ime_active: false,
             is_popup: false,
             popup_parent: None,
+            has_focus: false,
         }
     }
 
@@ -475,27 +478,27 @@ impl XlibWindow {
 
     /// Sends a `_NET_WM_STATE` client message. `second` is 0 when only one state changes.
     fn set_net_wm_state(&self, add_remove: c_long, first: x11_sys::Atom, second: x11_sys::Atom) {
+        let net_wm_state = get_xlib_app_global().atoms.net_wm_state;
+        self.send_root_message(net_wm_state, [add_remove, first as c_long, second as c_long, 0, 0]);
+    }
+
+    /// Sends a client message about this window to the root, where the window manager reads it.
+    fn send_root_message(&self, message_type: x11_sys::Atom, data: [c_long; 5]) {
         unsafe {
-            let default_screen = x11_sys::XDefaultScreen(get_xlib_app_global().display);
-            let root_window = x11_sys::XRootWindow(get_xlib_app_global().display, default_screen);
+            let display = get_xlib_app_global().display;
+            let root_window = x11_sys::XRootWindow(display, x11_sys::XDefaultScreen(display));
             let mut xclient = x11_sys::XClientMessageEvent {
                 type_: x11_sys::ClientMessage as i32,
                 serial: 0,
                 send_event: 0,
-                display: get_xlib_app_global().display,
+                display,
                 window: self.window.unwrap(),
-                message_type: get_xlib_app_global().atoms.net_wm_state,
+                message_type,
                 format: 32,
-                data: {
-                    let mut msg = mem::zeroed::<x11_sys::XClientMessageEvent__bindgen_ty_1>();
-                    msg.l[0] = add_remove;
-                    msg.l[1] = first as c_long;
-                    msg.l[2] = second as c_long;
-                    msg
-                },
+                data: x11_sys::XClientMessageEvent__bindgen_ty_1 { l: data },
             };
             x11_sys::XSendEvent(
-                get_xlib_app_global().display,
+                display,
                 root_window,
                 0,
                 (x11_sys::SubstructureNotifyMask | x11_sys::SubstructureRedirectMask) as c_long,
@@ -546,6 +549,54 @@ impl XlibWindow {
                 default_screen,
             );
             x11_sys::XFlush(get_xlib_app_global().display);
+        }
+    }
+
+    /// ICCCM: mapping an iconic window brings it back to Normal; a mapped one ignores this.
+    pub fn deminiaturize(&self) {
+        let Some(window) = self.window else { return };
+        let display = get_xlib_app_global().display;
+        unsafe {
+            x11_sys::XMapWindow(display, window);
+            x11_sys::XFlush(display);
+        }
+    }
+
+    /// Asks the window manager to bring the window forward with focus, un-minimizing it.
+    /// `activation_token` is the startup id the user's request came with, if any.
+    pub fn activate(&self, activation_token: Option<&str>) {
+        let Some(window) = self.window else { return };
+        let xlib_app = get_xlib_app_global();
+        let atoms = &xlib_app.atoms;
+        unsafe {
+            // With the startup id set, the window manager applies that startup's own rules.
+            if let Some(token) = activation_token {
+                x11_sys::XChangeProperty(
+                    xlib_app.display,
+                    window,
+                    atoms.net_startup_id,
+                    atoms.utf8_string,
+                    8,
+                    x11_sys::PropModeReplace as i32,
+                    token.as_ptr(),
+                    token.len() as i32,
+                );
+            }
+            x11_sys::XMapWindow(xlib_app.display, window);
+        }
+        // The click's own X time, from the startup id's `_TIME<n>` as GTK reads it.
+        let token_time = activation_token
+            .and_then(|token| token.rfind("_TIME").map(|i| &token[i + 5..]))
+            .and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next()?.parse::<u32>().ok())
+            .filter(|time| *time != 0);
+        let time = token_time.map_or(xlib_app.last_user_time, c_ulong::from);
+        // Source 1 means an app asks, which the window manager weighs against `time`.
+        self.send_root_message(atoms.net_active_window, [1, time as c_long, 0, 0, 0]);
+        if let Some(token) = activation_token {
+            xlib_app.send_startup_complete(token);
+        }
+        unsafe {
+            x11_sys::XFlush(xlib_app.display);
         }
     }
 
