@@ -1,9 +1,388 @@
-use std::ffi::c_void;
+//! The Rust half of makepad's Android components: process start, and handing intents and jobs
+//! to the handlers crates register in makepad-android-state.
+
+use {
+    crate::cx::Cx,
+    makepad_android_state::{IntentSource, JobHandle, KeepAliveHandle, RawIntent, RawJob},
+    makepad_jni_sys as jni_sys,
+    std::{
+        ffi::{c_void, CStr},
+        mem::ManuallyDrop,
+        panic::{catch_unwind, AssertUnwindSafe},
+        sync::{Arc, Mutex, MutexGuard, Once, OnceLock, PoisonError, Weak},
+    },
+};
+
+// The same values as `MakepadBackground.SOURCE_RECEIVER` and `SOURCE_ACTIVITY`.
+const SOURCE_RECEIVER: jni_sys::jint = 0;
+const SOURCE_ACTIVITY: jni_sys::jint = 1;
+const JNI_OK: jni_sys::jint = 0;
+
+/// `MakepadBackground` and the two methods Rust calls on it.
+struct BackgroundClass {
+    class: jni_sys::jclass,
+    release: jni_sys::jmethodID,
+    finish_job: jni_sys::jmethodID,
+}
+
+// A global class ref and its method ids work on every thread.
+unsafe impl Send for BackgroundClass {}
+unsafe impl Sync for BackgroundClass {}
+
+static BACKGROUND_CLASS: OnceLock<BackgroundClass> = OnceLock::new();
 
 /// Every makepad component calls this first, on the main thread, before any app code runs.
 ///
 /// # Safety
 /// `env` and `app_context` must be the JNI env and Application context its JNI call got.
-pub unsafe fn process_start(_env: *mut c_void, _app_context: *const c_void) {
+pub unsafe fn process_start(env: *mut c_void, app_context: *const c_void) {
+    static PROCESS_START: Once = Once::new();
+    PROCESS_START.call_once(|| {
+        let env = env as *mut jni_sys::JNIEnv;
+        Cx::init_log();
+        super::android::install_android_panic_hook();
+        if let Some(set_application_context) = makepad_android_state::get_application_context_setter_fn() {
+            set_application_context(((**env).NewGlobalRef.unwrap())(env, app_context as jni_sys::jobject));
+        }
+        // `FindClass` on our own threads only sees system classes, so we look this one up now.
+        // Each lookup only runs if the one before it didn't leave an exception pending.
+        let class = ((**env).FindClass.unwrap())(env, c"dev/makepad/android/MakepadBackground".as_ptr());
+        let get_static_method_id = (**env).GetStaticMethodID.unwrap();
+        let release = if class.is_null() {
+            std::ptr::null_mut()
+        } else {
+            get_static_method_id(env, class, c"release".as_ptr(), c"(J)V".as_ptr())
+        };
+        let finish_job = if release.is_null() {
+            std::ptr::null_mut()
+        } else {
+            get_static_method_id(env, class, c"finishJob".as_ptr(), c"(JZ)V".as_ptr())
+        };
+        let global_class = if finish_job.is_null() {
+            std::ptr::null_mut()
+        } else {
+            ((**env).NewGlobalRef.unwrap())(env, class)
+        };
+        clear_exception(env);
+        if !class.is_null() {
+            ((**env).DeleteLocalRef.unwrap())(env, class);
+        }
+        if global_class.is_null() {
+            crate::error!("Couldn't find MakepadBackground, so Android keep-alives and jobs are never released");
+        } else {
+            let _ = BACKGROUND_CLASS.set(BackgroundClass {
+                class: global_class,
+                release,
+                finish_job,
+            });
+        }
+    });
     crate::app_main::run_init_process();
+}
+
+/// Runs `f` with this thread's JNI env, since a keep-alive or a job can be let go of on any
+/// thread. A thread that isn't attached to the VM is attached just for the call.
+fn with_background_class(f: impl FnOnce(*mut jni_sys::JNIEnv, &BackgroundClass)) {
+    let Some(background_class) = BACKGROUND_CLASS.get() else {
+        return;
+    };
+    unsafe {
+        let vm = makepad_android_state::get_java_vm();
+        let mut env: *mut jni_sys::JNIEnv = std::ptr::null_mut();
+        let get_env = (**vm).GetEnv.unwrap();
+        let was_attached = get_env(vm, (&mut env as *mut *mut jni_sys::JNIEnv).cast(), jni_sys::JNI_VERSION_1_6) == JNI_OK;
+        if !was_attached && ((**vm).AttachCurrentThread.unwrap())(vm, &mut env, std::ptr::null_mut()) != JNI_OK {
+            crate::error!("Couldn't attach a thread to the Java VM, so MakepadBackground missed a release");
+            return;
+        }
+        // JNI calls aren't allowed while an exception is pending, so we set the caller's aside.
+        let pending_exception = ((**env).ExceptionOccurred.unwrap())(env);
+        if !pending_exception.is_null() {
+            ((**env).ExceptionClear.unwrap())(env);
+        }
+        f(env, background_class);
+        clear_exception(env);
+        if !pending_exception.is_null() {
+            ((**env).Throw.unwrap())(env, pending_exception);
+            ((**env).DeleteLocalRef.unwrap())(env, pending_exception);
+        }
+        if !was_attached {
+            ((**vm).DetachCurrentThread.unwrap())(vm);
+        }
+    }
+}
+
+/// Logs and clears a pending Java exception, so it can't break the next JNI call or reach Java.
+unsafe fn clear_exception(env: *mut jni_sys::JNIEnv) {
+    if ((**env).ExceptionCheck.unwrap())(env) != 0 {
+        ((**env).ExceptionDescribe.unwrap())(env);
+        ((**env).ExceptionClear.unwrap())(env);
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Runs callbacks the OS triggered; a panicking one can't unwind into Java or skip the rest.
+fn run_callbacks(callbacks: Vec<Box<dyn FnOnce() + Send>>, what: &str) {
+    for callback in callbacks {
+        if catch_unwind(AssertUnwindSafe(callback)).is_err() {
+            crate::error!("An Android {what} callback panicked");
+        }
+    }
+}
+
+/// The work a broadcast started; Java holds the process for it until the last keep-alive drops.
+struct Work {
+    id: jni_sys::jlong,
+    expiring: Mutex<Expiring>,
+}
+
+#[derive(Default)]
+struct Expiring {
+    has_expired: bool,
+    callbacks: Vec<Box<dyn FnOnce() + Send>>,
+}
+
+impl Drop for Work {
+    fn drop(&mut self) {
+        let id = self.id;
+        with_background_class(|env, background_class| unsafe {
+            ((**env).CallStaticVoidMethod.unwrap())(env, background_class.class, background_class.release, id);
+        });
+    }
+}
+
+struct KeepAlive(Arc<Work>);
+
+impl KeepAliveHandle for KeepAlive {
+    fn on_expiring(&self, f: Box<dyn FnOnce() + Send>) {
+        let mut expiring = lock(&self.0.expiring);
+        if expiring.has_expired {
+            drop(expiring);
+            f();
+        } else {
+            expiring.callbacks.push(f);
+        }
+    }
+}
+
+/// A started job's state, which Java holds until the job is finished and its record is gone.
+struct JobInner {
+    java_job_id: jni_sys::jlong,
+    progress: Mutex<JobProgress>,
+}
+
+#[derive(Default)]
+struct JobProgress {
+    /// Once the holder finished the job: whether it asked for another run.
+    finished_with_retry: Option<bool>,
+    is_stopping: bool,
+    on_stopping: Vec<Box<dyn FnOnce() + Send>>,
+}
+
+impl JobInner {
+    fn finish(&self, retry: bool) {
+        let mut progress = lock(&self.progress);
+        if progress.finished_with_retry.is_some() {
+            return;
+        }
+        progress.finished_with_retry = Some(retry);
+        drop(progress);
+        let java_job_id = self.java_job_id;
+        with_background_class(|env, background_class| unsafe {
+            ((**env).CallStaticVoidMethod.unwrap())(
+                env,
+                background_class.class,
+                background_class.finish_job,
+                java_job_id,
+                retry as jni_sys::jint,
+            );
+        });
+    }
+}
+
+/// The handle a job's handler gets; dropping it unfinished asks Android for another run.
+struct Job(Arc<JobInner>);
+
+impl JobHandle for Job {
+    fn on_stopping(&self, f: Box<dyn FnOnce() + Send>) {
+        let mut progress = lock(&self.0.progress);
+        if progress.is_stopping {
+            drop(progress);
+            f();
+        } else {
+            progress.on_stopping.push(f);
+        }
+    }
+
+    fn finish(self: Box<Self>, retry: bool) {
+        self.0.finish(retry);
+    }
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        self.0.finish(true);
+    }
+}
+
+/// Hands an intent to the handler registered for its action. For a broadcast, it returns a weak
+/// handle to the work if the handler kept its keep-alive, else 0.
+#[no_mangle]
+unsafe extern "C" fn Java_dev_makepad_android_MakepadNative_onIntent(
+    env: *mut jni_sys::JNIEnv,
+    _: jni_sys::jclass,
+    intent: jni_sys::jobject,
+    source: jni_sys::jint,
+    work_id: jni_sys::jlong,
+) -> jni_sys::jlong {
+    if intent.is_null() {
+        return 0;
+    }
+    let class = ((**env).GetObjectClass.unwrap())(env, intent);
+    let get_action = ((**env).GetMethodID.unwrap())(env, class, c"getAction".as_ptr(), c"()Ljava/lang/String;".as_ptr());
+    ((**env).DeleteLocalRef.unwrap())(env, class);
+    let java_action = if get_action.is_null() {
+        std::ptr::null_mut()
+    } else {
+        ((**env).CallObjectMethod.unwrap())(env, intent, get_action)
+    };
+    clear_exception(env);
+    if java_action.is_null() {
+        return 0;
+    }
+    let chars = ((**env).GetStringUTFChars.unwrap())(env, java_action, std::ptr::null_mut());
+    let action = (!chars.is_null()).then(|| CStr::from_ptr(chars).to_string_lossy().into_owned());
+    if !chars.is_null() {
+        ((**env).ReleaseStringUTFChars.unwrap())(env, java_action, chars);
+    }
+    clear_exception(env);
+    ((**env).DeleteLocalRef.unwrap())(env, java_action);
+    let Some(action) = action else {
+        return 0;
+    };
+    let Some(handler) = makepad_android_state::get_intent_handler(&action) else {
+        static UNHANDLED_ACTIONS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let mut unhandled_actions = lock(&UNHANDLED_ACTIONS);
+        if !unhandled_actions.contains(&action) {
+            crate::error!("Nothing handles the Android intent action {action}, so its intents are dropped");
+            unhandled_actions.push(action);
+        }
+        return 0;
+    };
+    let (source, work) = match source {
+        SOURCE_RECEIVER => (
+            IntentSource::Receiver,
+            Some(Arc::new(Work { id: work_id, expiring: Mutex::default() })),
+        ),
+        SOURCE_ACTIVITY => (IntentSource::Activity, None),
+        _ => return 0,
+    };
+    let raw_intent = RawIntent {
+        env,
+        intent,
+        source,
+        keep_alive: work.clone().map(|work| Box::new(KeepAlive(work)) as Box<dyn KeepAliveHandle>),
+    };
+    let result = catch_unwind(AssertUnwindSafe(|| handler(raw_intent)));
+    clear_exception(env);
+    if result.is_err() {
+        crate::error!("The handler for the Android intent action {action} panicked, so its intent was dropped");
+        return 0;
+    }
+    match work {
+        Some(work) if Arc::strong_count(&work) > 1 => Weak::into_raw(Arc::downgrade(&work)) as usize as jni_sys::jlong,
+        _ => 0,
+    }
+}
+
+/// The OS is taking the process's running time back from this work.
+#[no_mangle]
+unsafe extern "C" fn Java_dev_makepad_android_MakepadNative_onWorkExpiring(
+    env: *mut jni_sys::JNIEnv,
+    _: jni_sys::jclass,
+    rust_work: jni_sys::jlong,
+) {
+    // Java keeps its weak handle until `dropWork`, so we only borrow it here.
+    let work = ManuallyDrop::new(Weak::from_raw(rust_work as usize as *const Work));
+    let Some(work) = work.upgrade() else {
+        return;
+    };
+    let callbacks = {
+        let mut expiring = lock(&work.expiring);
+        expiring.has_expired = true;
+        std::mem::take(&mut expiring.callbacks)
+    };
+    run_callbacks(callbacks, "keep-alive expiry");
+    clear_exception(env);
+}
+
+#[no_mangle]
+unsafe extern "C" fn Java_dev_makepad_android_MakepadNative_dropWork(
+    _: *mut jni_sys::JNIEnv,
+    _: jni_sys::jclass,
+    rust_work: jni_sys::jlong,
+) {
+    drop(Weak::from_raw(rust_work as usize as *const Work));
+}
+
+/// Hands a started job to the handler registered for its id. It returns 0 only if there's none,
+/// since a job whose handle was dropped still finishes through Java.
+#[no_mangle]
+unsafe extern "C" fn Java_dev_makepad_android_MakepadNative_onJobStart(
+    env: *mut jni_sys::JNIEnv,
+    _: jni_sys::jclass,
+    job_id: jni_sys::jint,
+    is_expedited: jni_sys::jboolean,
+    java_job_id: jni_sys::jlong,
+) -> jni_sys::jlong {
+    let Some(handler) = makepad_android_state::get_job_handler(job_id) else {
+        crate::error!("Nothing handles Android job {job_id}, so Android drops it");
+        return 0;
+    };
+    let job = Arc::new(JobInner { java_job_id, progress: Mutex::default() });
+    let raw_job = RawJob {
+        job_id,
+        is_expedited: is_expedited != 0,
+        handle: Box::new(Job(job.clone())),
+    };
+    if catch_unwind(AssertUnwindSafe(|| handler(raw_job))).is_err() {
+        crate::error!("The handler for Android job {job_id} panicked");
+    }
+    clear_exception(env);
+    Arc::into_raw(job) as usize as jni_sys::jlong
+}
+
+/// Android is stopping the job early. Returns whether Android should run it again.
+#[no_mangle]
+unsafe extern "C" fn Java_dev_makepad_android_MakepadNative_onJobStopping(
+    env: *mut jni_sys::JNIEnv,
+    _: jni_sys::jclass,
+    rust_job: jni_sys::jlong,
+) -> jni_sys::jboolean {
+    // Java keeps its handle until `dropJob`, so we only borrow it here.
+    let job = ManuallyDrop::new(Arc::from_raw(rust_job as usize as *const JobInner));
+    let callbacks = {
+        let mut progress = lock(&job.progress);
+        // A finish that's still on its way to Java already said whether to run it again.
+        if let Some(retry) = progress.finished_with_retry {
+            return retry as jni_sys::jboolean;
+        }
+        progress.is_stopping = true;
+        std::mem::take(&mut progress.on_stopping)
+    };
+    run_callbacks(callbacks, "job stop");
+    clear_exception(env);
+    true as jni_sys::jboolean
+}
+
+#[no_mangle]
+unsafe extern "C" fn Java_dev_makepad_android_MakepadNative_dropJob(
+    _: *mut jni_sys::JNIEnv,
+    _: jni_sys::jclass,
+    rust_job: jni_sys::jlong,
+) {
+    drop(Arc::from_raw(rust_job as usize as *const JobInner));
 }

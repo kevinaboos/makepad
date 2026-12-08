@@ -141,7 +141,8 @@ fn android_panic_summary(info: &std::panic::PanicHookInfo<'_>) -> String {
     )
 }
 
-fn install_android_panic_hook() {
+/// Once per process, from `process_start`, so a process without an Activity logs panics too.
+pub(crate) fn install_android_panic_hook() {
     let previous_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let summary = android_panic_summary(info);
@@ -1469,9 +1470,13 @@ impl Cx {
                 }
             }
             FromJavaMessage::Pause => {
+                self.os.activity_resumed = false;
+                self.set_app_active(self.os.activity_resumed && self.os.window_focused);
                 self.call_event_handler(&Event::Pause);
             }
             FromJavaMessage::Resume => {
+                self.os.activity_resumed = true;
+                self.set_app_active(self.os.activity_resumed && self.os.window_focused);
                 if self.os.fullscreen {
                     unsafe {
                         let env = attach_jni_env();
@@ -1532,6 +1537,9 @@ impl Cx {
                 self.os.ignore_destroy = false;
             }
             FromJavaMessage::WindowFocusChanged { has_focus } => {
+                // The shade and other system windows take focus without pausing us.
+                self.os.window_focused = has_focus;
+                self.set_app_active(self.os.activity_resumed && self.os.window_focused);
                 let window_id = CxWindowPool::id_zero();
                 if has_focus {
                     self.call_event_handler(&Event::WindowGotFocus(window_id));
@@ -2210,8 +2218,6 @@ impl Cx {
 
         let (from_java_tx, from_java_rx) = mpsc::channel();
 
-        install_android_panic_hook();
-
         android_jni::jni_set_activity(activity_handle);
         android_jni::jni_set_from_java_tx(from_java_tx);
 
@@ -2231,6 +2237,9 @@ impl Cx {
             let mut initial_params: Option<AndroidParams> = None;
             let mut initial_surface: Option<(*mut ndk_sys::ANativeWindow, i32, i32)> = None;
             let mut initial_physical_keyboard: Option<bool> = None;
+            // Resume, Pause and focus changes can come before the first surface, and Startup must see them.
+            let mut activity_resumed = false;
+            let mut window_focused = false;
 
             let (window, width, height, android_params) = loop {
                 // Here use blocking method `recv` to reduce CPU usage during cold start.
@@ -2267,6 +2276,9 @@ impl Cx {
                     Ok(FromJavaMessage::PhysicalKeyboard { connected }) => {
                         initial_physical_keyboard = Some(connected);
                     }
+                    Ok(FromJavaMessage::Resume) => activity_resumed = true,
+                    Ok(FromJavaMessage::Pause) => activity_resumed = false,
+                    Ok(FromJavaMessage::WindowFocusChanged { has_focus }) => window_focused = has_focus,
                     Ok(FromJavaMessage::SurfaceDestroyed { ack }) => {
                         if let Some((old_window, _, _)) = initial_surface.take() {
                             unsafe {
@@ -2293,6 +2305,10 @@ impl Cx {
                 cx.set_physical_keyboard_state(connected);
             }
             cx.os.display_size = dvec2(width as f64, height as f64);
+            cx.os.activity_resumed = activity_resumed;
+            cx.os.window_focused = window_focused;
+            // No event for the starting value; the app reads it at Startup.
+            cx.app_activity.is_active = activity_resumed && window_focused;
 
             // SAFETY:
             // The LibEgl instance (libegl) has been properly loaded and initialized earlier.
@@ -3386,6 +3402,7 @@ impl Cx {
                         android_jni::to_java_set_full_screen(env, false);
                     }
                 }
+                CxOsOp::ActivateWindow { .. } => {} // The OS brings the app forward on a notification tap.
                 CxOsOp::SetSystemBarDarkIcons(dark_icons) => unsafe {
                     let env = attach_jni_env();
                     android_jni::to_java_set_system_bar_appearance(env, dark_icons);
@@ -3691,6 +3708,8 @@ impl Default for CxOs {
             vulkan: None,
             quit: false,
             fullscreen: false,
+            activity_resumed: false,
+            window_focused: false,
             last_app_background_argb: None,
             timers: Default::default(),
             video_surfaces: HashMap::new(),
@@ -3842,6 +3861,10 @@ pub struct CxOs {
     pub frame_time: i64,
     pub quit: bool,
     pub fullscreen: bool,
+    /// Between the activity's `onResume` and `onPause`.
+    pub(crate) activity_resumed: bool,
+    /// Whether the activity's window has input focus, which the notification shade takes away.
+    pub(crate) window_focused: bool,
     pub(crate) last_app_background_argb: Option<u32>,
     pub(crate) start_time: Instant,
     pub(crate) timers: PollTimers,

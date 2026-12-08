@@ -162,7 +162,8 @@ pub struct RawIntent {
 
 /// Keeps the process running while it's held, so the work an intent started can finish.
 pub trait KeepAliveHandle: Send + Sync + 'static {
-    /// Runs `f` once if the OS takes the process's running time back before the handle drops.
+    /// Runs `f` once if the OS takes the process's running time back before the handle drops:
+    /// on the main thread, or right away if that already happened.
     fn on_expiring(&self, f: Box<dyn FnOnce() + Send>);
 }
 
@@ -193,7 +194,8 @@ pub struct RawJob {
 
 /// A running job; dropping it without calling `finish` asks Android for another run.
 pub trait JobHandle: Send + Sync + 'static {
-    /// Runs `f` once if Android stops the job before it's finished (a time limit or a lost constraint).
+    /// Runs `f` once if Android stops the job before it's finished (a time limit or a lost
+    /// constraint): on the main thread, or right away if that already happened.
     fn on_stopping(&self, f: Box<dyn FnOnce() + Send>);
     /// Tells Android the job is done, `retry` asking for another run.
     fn finish(self: Box<Self>, retry: bool);

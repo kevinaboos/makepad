@@ -1576,6 +1576,7 @@ public class MakepadActivity
         mVideoPlaybackHandler = new Handler(mVideoPlaybackThread.getLooper());
         mVideoPlayerRunnables = new HashMap<Long, VideoPlayerRunnable>();
 
+        MakepadNative.onProcessStart(getApplicationContext());
         MakepadNative.activityOnCreate(this);
         registerPhysicalKeyboardListener();
 
