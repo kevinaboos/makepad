@@ -63,6 +63,9 @@ use {
     },
 };
 
+const UI_APPLICATION_STATE_ACTIVE: isize = 0;
+const UI_APPLICATION_STATE_BACKGROUND: isize = 2;
+
 pub(crate) fn wake_ui_event_loop() {
     unsafe {
         let main_thread_block = objc_block!(move || {});
@@ -760,8 +763,20 @@ impl Cx {
                 self.display_context.screen_size = geom.inner_size;
                 self.display_context.safe_area_insets = geom.safe_area_insets;
                 self.update_safe_inset_script_values(geom.safe_area_insets);
+                let application_state: isize = unsafe {
+                    let ui_app: ObjcId = msg_send![class!(UIApplication), sharedApplication];
+                    msg_send![ui_app, applicationState]
+                };
+                // Startup reads this without an event, so we set it quietly.
+                self.app_activity.is_active = application_state == UI_APPLICATION_STATE_ACTIVE;
                 self.call_event_handler(&Event::Startup);
-                self.call_event_handler(&Event::Foreground);
+                // Startup comes with our first frame, which iOS can draw while it keeps the app in the
+                // background (say, for a snapshot after a background launch), so then we say Background.
+                if application_state == UI_APPLICATION_STATE_BACKGROUND {
+                    self.call_event_handler(&Event::Background);
+                } else {
+                    self.call_event_handler(&Event::Foreground);
+                }
                 self.redraw_all();
             }
             IosEvent::Foreground => {
@@ -778,9 +793,11 @@ impl Cx {
                 metal_cx.clear_staging_pool();
             }
             IosEvent::Pause => {
+                self.set_app_active(false);
                 self.call_event_handler(&Event::Pause);
             }
             IosEvent::Resume => {
+                self.set_app_active(true);
                 if let Some(event) = with_ios_app(|app| app.sync_physical_keyboard_state()) {
                     self.update_physical_keyboard_state(event.connected);
                 }
@@ -1296,6 +1313,8 @@ impl Cx {
                 CxOsOp::NormalizeWindow(_window_id) => {
                     IosApp::set_fullscreen(false);
                 }
+                // iOS brings the app forward itself on a notification tap.
+                CxOsOp::ActivateWindow { .. } => {}
                 CxOsOp::SetCursor(_) => {
                     // no need
                 }

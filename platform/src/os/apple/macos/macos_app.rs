@@ -27,6 +27,7 @@ use {
             cx_native::EventFlow,
             macos::{macos_delegates::*, macos_event::*, macos_ime::MacosImeKeyboard, macos_window::MacosWindow},
         },
+        thread::SignalToUI,
         window::WindowId,
     },
     makepad_objc_sys::{objc_block, Encode, Encoding},
@@ -330,6 +331,11 @@ pub struct MacosApp {
     event_callback: Option<Box<dyn FnMut(MacosEvent) -> EventFlow>>,
     pub(crate) event_flow: EventFlow,
     pub(crate) terminating_from_app_delegate: bool,
+    /// Whether the launch AppKit just finished is a background one, until the event loop sends it on.
+    pub(crate) launch_finished: Option<bool>,
+    /// Our windows' key status changes in AppKit's order, for whether the app is active. Some come
+    /// while our callback is busy, which drops their focus events, so we can't count on those.
+    pub(crate) window_focus_changes: Vec<(WindowId, bool)>,
 
     pub cursors: HashMap<MouseCursor, ObjcId>,
     pub current_cursor: MouseCursor,
@@ -417,6 +423,8 @@ impl MacosApp {
                 pin_ns_moves: 0,
                 pin_sum_dx: 0.0,
                 terminating_from_app_delegate: false,
+                launch_finished: None,
+                window_focus_changes: Vec::new(),
                 //current_ns_event: None,
                 menu_command_fired: false,
             }
@@ -472,6 +480,14 @@ impl MacosApp {
             } else {
                 let () = msg_send![ns_app, setActivationPolicy: NSApplicationActivationPolicy::NSApplicationActivationPolicyAccessory as i64];
             }
+        }
+    }
+
+    pub fn note_window_focus(&mut self, window_id: WindowId, has_focus: bool) {
+        self.window_focus_changes.push((window_id, has_focus));
+        // A busy callback drops the focus event that would apply this, so the next beat does.
+        if self.event_callback.is_none() {
+            SignalToUI::set_internal_signal();
         }
     }
 
@@ -694,6 +710,10 @@ impl MacosApp {
                         time: None,
                         timer_id: REMOTE_CAPTURE_TIMER_ID,
                     }));
+                }
+                // A background launch runs no paint clock, so its wakes are where it hears a request.
+                if crate::background_launch::is_waiting_for_ui() {
+                    MacosApp::do_callback(MacosEvent::BackgroundLaunchStep);
                 }
             }
             NSEventType::NSKeyUp => {
@@ -992,6 +1012,13 @@ impl MacosApp {
                 app.init_quit_menu();
                 app.begin_test_instance_activity();
             });
+            // AppKit tells our delegate once it handles the launch, unless launching already finished
+            // before we set the delegate. Then that call never comes, so we take it as a normal launch.
+            let current_app: ObjcId = msg_send![class!(NSRunningApplication), currentApplication];
+            let is_finished_launching: bool = msg_send![current_app, isFinishedLaunching];
+            if is_finished_launching {
+                with_macos_app(|app| app.launch_finished = app.launch_finished.or(Some(false)));
+            }
             // get_macos_app_global().startup_focus_hack();
 
             loop {
@@ -1021,6 +1048,10 @@ impl MacosApp {
                             inMode: NSDefaultRunLoopMode
                             dequeue: YES
                         ];
+                        // We send the launch before the event, so the event comes after `Event::Startup`.
+                        if let Some(is_background) = with_macos_app(|app| app.launch_finished.take()) {
+                            MacosApp::do_callback(MacosEvent::LaunchFinished { is_background });
+                        }
                         //self.current_ns_event = Some(ns_event);
                         if ns_event != nil {
                             MacosApp::process_ns_event(ns_event);

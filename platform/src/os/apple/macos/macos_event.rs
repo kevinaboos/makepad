@@ -13,6 +13,10 @@ use crate::{
 #[derive(Debug, Clone)]
 pub enum MacosEvent {
     AppQuitRequested,
+    /// AppKit finished launching us; a background launch was for a notification action.
+    LaunchFinished { is_background: bool },
+    /// A wake while a background launch waits for its UI, maybe with a request to start it or quit.
+    BackgroundLaunchStep,
     PopupDismissed(PopupDismissedEvent),
     WindowGotFocus(WindowId),
     WindowLostFocus(WindowId),

@@ -1,6 +1,7 @@
 use {
     crate::{
         cursor::MouseCursor,
+        cx::Cx,
         event::{
             finger::{MouseButton, ScrollPhase},
             DragEvent, DragItem, DragResponse, DropEvent,
@@ -15,7 +16,7 @@ use {
             },
             cx_native::EventFlow,
             macos::{
-                macos_app::{try_with_macos_app, with_macos_app, MacosApp},
+                macos_app::{try_with_macos_app, wake_event_loop, with_macos_app, MacosApp},
                 macos_event::MacosEvent,
                 macos_window::{clear_marked_text_ivar, get_cocoa_window},
             },
@@ -173,6 +174,22 @@ pub fn define_app_delegate() -> *const Class {
         }
     }
 
+    extern "C" fn application_did_finish_launching(_: &Object, _: Sel, notification: ObjcId) {
+        let is_background = unsafe { is_notification_action_launch(notification) };
+        // A panic in `Event::Startup` can't unwind through AppKit, so the event loop sends this on.
+        with_macos_app(|app| app.launch_finished = Some(is_background));
+        wake_event_loop();
+    }
+
+    extern "C" fn application_should_handle_reopen(_: &Object, _: Sel, _: ObjcId, _: BOOL) -> BOOL {
+        // A Dock, Finder or Spotlight launch while we wait in the background means the user wants the UI.
+        if crate::background_launch::is_waiting_for_ui() {
+            Cx::request_ui();
+            return NO;
+        }
+        YES
+    }
+
     let superclass = class!(NSObject);
     let mut decl = ClassDecl::new("NSAppDelegate", superclass).unwrap();
     unsafe {
@@ -180,9 +197,46 @@ pub fn define_app_delegate() -> *const Class {
             sel!(applicationShouldTerminate:),
             application_should_terminate as extern "C" fn(&Object, Sel, ObjcId) -> isize,
         );
+        decl.add_method(
+            sel!(applicationDidFinishLaunching:),
+            application_did_finish_launching as extern "C" fn(&Object, Sel, ObjcId),
+        );
+        decl.add_method(
+            sel!(applicationShouldHandleReopen: hasVisibleWindows:),
+            application_should_handle_reopen as extern "C" fn(&Object, Sel, ObjcId, BOOL) -> BOOL,
+        );
     }
 
     return decl.register();
+}
+
+#[link(name = "AppKit", kind = "framework")]
+extern "C" {
+    static NSApplicationLaunchUserNotificationKey: ObjcId;
+}
+
+/// Whether macOS launched us for a notification's button, reply or dismissal rather than a tap on
+/// its body. Anything we can't read that way is a normal launch, so in doubt we show the UI.
+unsafe fn is_notification_action_launch(notification: ObjcId) -> bool {
+    // Nothing can have launched us for a notification response if UserNotifications isn't loaded.
+    let Some(response_class) = Class::get("UNNotificationResponse") else {
+        return false;
+    };
+    let user_info: ObjcId = msg_send![notification, userInfo];
+    if user_info == nil {
+        return false;
+    }
+    let response: ObjcId = msg_send![user_info, objectForKey: NSApplicationLaunchUserNotificationKey];
+    if response == nil {
+        return false;
+    }
+    // A reply's UNTextInputNotificationResponse is a kind of UNNotificationResponse too.
+    let is_response: bool = msg_send![response, isKindOfClass: response_class];
+    if !is_response {
+        return false;
+    }
+    let action_id: ObjcId = msg_send![response, actionIdentifier];
+    action_id != nil && nsstring_to_string(action_id) != "com.apple.UNNotificationDefaultActionIdentifier"
 }
 
 pub fn define_menu_target_class() -> *const Class {

@@ -2,6 +2,7 @@ use crate::frame_trace::TickSource;
 use crate::present_trace::{Cause as PresentCause, Stage as PresentStage};
 use {
     crate::{
+        background_launch::{self, BackgroundLaunchStep},
         cx::{Cx, OsType},
         cx_api::{CxOsApi, CxOsOp, OpenUrlInPlace},
         draw_pass::CxDrawPassParent,
@@ -677,12 +678,8 @@ impl Cx {
         }));
 
         cx.borrow_mut().os.refresh_interval = fastest_display_interval();
-        cx.borrow_mut().call_event_handler(&Event::Startup);
-        cx.borrow_mut().redraw_all();
-        // Start timer if there's initial work after startup
-        if cx.borrow().need_redrawing() {
-            cx.borrow_mut().ensure_timer0_started();
-        }
+        // `Event::Startup` waits for `applicationDidFinishLaunching:`, the first place that knows
+        // whether macOS launched us for a notification action, which gets no UI until asked.
         crate::startup_trace("event_loop: entering AppKit loop");
         MacosApp::event_loop();
         if let Some(dir) = dev_launch {
@@ -1074,6 +1071,21 @@ impl Cx {
         }
     }
 
+    fn start_ui_and_paint_clock(&mut self) {
+        self.start_ui();
+        if self.need_redrawing() {
+            self.ensure_timer0_started();
+        }
+    }
+
+    /// Applies our windows' key changes to whether the app is active, in the order AppKit made them.
+    fn apply_window_focus_changes(&mut self) {
+        let changes = with_macos_app(|app| std::mem::take(&mut app.window_focus_changes));
+        for (window_id, has_focus) in changes {
+            self.on_window_focus_changed(window_id, has_focus);
+        }
+    }
+
     fn cocoa_event_callback(
         &mut self,
         event: MacosEvent,
@@ -1171,6 +1183,8 @@ impl Cx {
                     let ui_signal = SignalToUI::check_and_clear_ui_signal();
                     if internal_signal || ui_signal {
                         self.handle_termination_signal();
+                        self.apply_window_focus_changes();
+                        self.flush_app_active_change();
                         self.handle_media_signals();
                         self.handle_script_signals();
                         needs_timer = true;
@@ -1299,6 +1313,42 @@ impl Cx {
                     return EventFlow::Exit;
                 }
             }
+            MacosEvent::LaunchFinished { is_background } => {
+                if !background_launch::is_decided() {
+                    if background_launch::begin(is_background) {
+                        self.start_ui_and_paint_clock();
+                    } else {
+                        // No Dock icon, menu bar or app switcher entry until the UI starts.
+                        with_macos_app(|app| app.show_in_dock(false));
+                        // A request made before we decided didn't wake us, so we look for it now.
+                        return self.cocoa_event_callback(
+                            MacosEvent::BackgroundLaunchStep,
+                            metal_cx,
+                            metal_windows,
+                        );
+                    }
+                }
+            }
+            MacosEvent::BackgroundLaunchStep => {
+                // Nothing else clears the internal signal while we wait, and a stale one would
+                // swallow the wake of the next request.
+                if SignalToUI::check_and_clear_internal_signal() {
+                    self.handle_termination_signal();
+                }
+                match background_launch::take_step() {
+                    Some(BackgroundLaunchStep::StartUi) => {
+                        with_macos_app(|app| app.show_in_dock(true));
+                        self.start_ui_and_paint_clock();
+                    }
+                    Some(BackgroundLaunchStep::Quit) => self.quit(),
+                    None => {}
+                }
+                // A quit has to land now, since a background launch may never wake again.
+                if let EventFlow::Exit = self.handle_platform_ops(metal_windows, metal_cx) {
+                    self.call_event_handler(&Event::Shutdown);
+                    return EventFlow::Exit;
+                }
+            }
             MacosEvent::WindowGotFocus(window_id) => {
                 // repaint all window passes. Metal sometimes doesnt flip buffers when hidden/no focus
                 for window in metal_windows.iter_mut() {
@@ -1307,14 +1357,17 @@ impl Cx {
                     }
                 }
                 self.call_event_handler(&Event::WindowGotFocus(window_id));
+                self.apply_window_focus_changes();
             }
             MacosEvent::WindowLostFocus(window_id) => {
                 // The pointer lock cannot outlive the window's focus.
                 with_macos_app(|app| app.release_pointer_lock_on_focus_loss());
                 self.call_event_handler(&Event::WindowLostFocus(window_id));
+                self.apply_window_focus_changes();
             }
             MacosEvent::PopupDismissed(event) => {
                 self.call_event_handler(&Event::PopupDismissed(event));
+                self.apply_window_focus_changes();
             }
             MacosEvent::WindowResizeLoopStart(window_id) => {
                 if let Some(window) = metal_windows.iter_mut().find(|w| w.window_id == window_id) {
@@ -1355,6 +1408,8 @@ impl Cx {
                     || self.windows[window_id].is_created;
                 let title = self.windows[window_id].create_title.clone();
                 self.call_event_handler(&Event::WindowClosed(wc));
+                self.apply_window_focus_changes();
+                self.on_window_focus_changed(window_id, false);
 
                 self.windows[window_id].is_created = false;
                 if user_closed {
@@ -1915,6 +1970,13 @@ impl Cx {
                         metal_windows.iter_mut().find(|w| w.window_id == window_id)
                     {
                         metal_window.cocoa_window.deminiaturize();
+                    }
+                }
+                CxOsOp::ActivateWindow { window_id, .. } => {
+                    if let Some(metal_window) =
+                        metal_windows.iter_mut().find(|w| w.window_id == window_id)
+                    {
+                        metal_window.cocoa_window.activate();
                     }
                 }
                 CxOsOp::MaximizeWindow(window_id) => {
@@ -2609,6 +2671,7 @@ impl CxOsApi for Cx {
                 // runs inside our event callback, where the delegate cannot
                 // re-enter it. Deliver the focus transition once here.
                 self.call_event_handler(&Event::WindowGotFocus(window_id));
+                self.apply_window_focus_changes();
             }
         }
     }

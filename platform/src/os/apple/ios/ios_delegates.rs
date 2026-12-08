@@ -399,12 +399,24 @@ pub fn define_ios_app_delegate() -> *const Class {
     let superclass = class!(NSObject);
     let mut decl = ClassDecl::new("NSAppDelegate", superclass).unwrap();
 
+    extern "C" fn will_finish_launching_with_options(
+        _: &Object,
+        _: Sel,
+        _: ObjcId,
+        _: ObjcId,
+    ) -> BOOL {
+        // Apple's place for setup that has to exist before launch finishes, like a notification delegate.
+        crate::app_main::run_init_process();
+        YES
+    }
+
     extern "C" fn did_finish_launching_with_options(
         _: &Object,
         _: Sel,
         _: ObjcId,
         _: ObjcId,
     ) -> BOOL {
+        crate::app_main::run_init_process();
         with_ios_app(|app| app.did_finish_launching_with_options());
         YES
     }
@@ -430,6 +442,11 @@ pub fn define_ios_app_delegate() -> *const Class {
     }
 
     unsafe {
+        decl.add_method(
+            sel!(application: willFinishLaunchingWithOptions:),
+            will_finish_launching_with_options
+                as extern "C" fn(&Object, Sel, ObjcId, ObjcId) -> BOOL,
+        );
         decl.add_method(
             sel!(application: didFinishLaunchingWithOptions:),
             did_finish_launching_with_options

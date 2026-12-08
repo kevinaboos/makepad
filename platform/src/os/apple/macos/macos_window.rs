@@ -637,6 +637,38 @@ impl MacosWindow {
             let () = msg_send![self.window, deminiaturize: nil];
         }
     }
+
+    /// Brings the window to the front as the key window. It never calls `restore`, which would
+    /// take a fullscreen window out of fullscreen; activating the app moves to its Space instead.
+    pub fn activate(&mut self) {
+        // A --remote or hidden run never takes focus, same as window creation.
+        if !focus_allowed() || std::env::var_os("MAKEPAD_HIDE_WINDOWS").is_some() {
+            return;
+        }
+        unsafe {
+            let ns_app: ObjcId = msg_send![class!(NSApplication), sharedApplication];
+            let is_hidden: bool = msg_send![ns_app, isHidden];
+            if is_hidden {
+                let () = msg_send![ns_app, unhideWithoutActivation];
+            }
+            let is_miniaturized: bool = msg_send![self.window, isMiniaturized];
+            if is_miniaturized {
+                let () = msg_send![self.window, deminiaturize: nil];
+            }
+            let () = msg_send![self.window, makeKeyAndOrderFront: nil];
+            if self.is_nonactivating_panel() {
+                return;
+            }
+            // `activate` is the macOS 14 replacement for activateIgnoringOtherApps:.
+            let has_activate: bool = msg_send![ns_app, respondsToSelector: sel!(activate)];
+            if has_activate {
+                let () = msg_send![ns_app, activate];
+            } else {
+                let () = msg_send![ns_app, activateIgnoringOtherApps: YES];
+            }
+        }
+    }
+
     pub fn maximize(&mut self) {
         unsafe {
             let () = msg_send![self.window, toggleFullScreen: nil];
@@ -1069,6 +1101,7 @@ impl MacosWindow {
         if self.retired {
             return;
         }
+        with_macos_app(|app| app.note_window_focus(self.window_id, true));
         self.do_callback(MacosEvent::WindowGotFocus(self.window_id));
     }
 
@@ -1076,6 +1109,7 @@ impl MacosWindow {
         if self.retired {
             return;
         }
+        with_macos_app(|app| app.note_window_focus(self.window_id, false));
         if self.is_popup {
             self.do_callback(MacosEvent::PopupDismissed(
                 crate::event::window::PopupDismissedEvent {
