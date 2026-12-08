@@ -109,7 +109,7 @@ ash = { path = "../libs/vulkan/ash", version = "0.38" }
 ## Note: we must not use local 'path' dependencies on `makepad-jni-sys` or `makepad-android-state`
 ## in order to guarantee that only one instance of each crate exists in the app binary.
 makepad-jni-sys = {version = "0.4.0"}
-makepad-android-state = {version = "0.1.0"}
+makepad-android-state = {version = "0.1.1"}
 naga = { path = "../libs/vulkan/naga", version = "27.0", features = ["wgsl-in", "spv-out"]}
 ash = { path = "../libs/vulkan/ash", version = "0.38" }
 

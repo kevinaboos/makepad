@@ -3,6 +3,7 @@ use crate::event::Event;
 use crate::font_policy::FontSet;
 use crate::ui_runner::UiRunner;
 use makepad_script::{ScriptValue, ScriptVm};
+use std::sync::{Once, OnceLock};
 
 #[cfg(target_env = "ohos")]
 pub use napi_ohos;
@@ -247,6 +248,84 @@ pub trait AppMain {
         // This assumes there is only one `AppMain`, and that `0` is reserved for it.
         UiRunner::new(0)
     }
+
+    /// Runs once per process before any UI, including a process the OS started without one.
+    /// It can't use `Cx`; keep it quick, since it runs on the main thread, which on desktop
+    /// is also the thread that creates every window.
+    fn init_process()
+    where
+        Self: Sized,
+    {
+    }
+}
+
+static INIT_PROCESS: OnceLock<fn()> = OnceLock::new();
+static INIT_PROCESS_ONCE: Once = Once::new();
+
+/// Records the app's `init_process` for `run_init_process`.
+#[doc(hidden)]
+pub fn set_init_process(init_process: fn()) {
+    let _ = INIT_PROCESS.set(init_process);
+}
+
+/// Runs the recorded `init_process` the first time this is called in the process.
+#[doc(hidden)]
+pub fn run_init_process() {
+    let Some(init_process) = INIT_PROCESS.get().copied() else {
+        return;
+    };
+    INIT_PROCESS_ONCE.call_once(|| {
+        #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+        raise_open_file_limit();
+        // JNI and Objective-C frames can sit above us, so a panic is logged here, never unwound.
+        if std::panic::catch_unwind(init_process).is_err() {
+            crate::error!("AppMain::init_process panicked");
+        }
+    });
+}
+
+/// iOS and macOS start apps with a soft limit of 256 open files, which a database or two can
+/// use up, so we raise it to 4096 (or the hard limit, if that's lower) before any app code runs.
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+fn raise_open_file_limit() {
+    use std::ffi::c_int;
+    #[cfg(any(target_vendor = "apple", target_env = "musl", target_env = "ohos"))]
+    type RlimT = u64;
+    #[cfg(not(any(target_vendor = "apple", target_env = "musl", target_env = "ohos")))]
+    type RlimT = std::ffi::c_ulong;
+    const RLIMIT_NOFILE: c_int = if cfg!(target_vendor = "apple") {
+        8
+    } else if cfg!(any(
+        target_arch = "mips",
+        target_arch = "mips32r6",
+        target_arch = "mips64",
+        target_arch = "mips64r6",
+    )) {
+        5
+    } else if cfg!(any(target_arch = "sparc", target_arch = "sparc64")) {
+        6
+    } else {
+        7
+    };
+    const WANTED_OPEN_FILES: RlimT = 4096;
+
+    #[repr(C)]
+    struct Rlimit {
+        rlim_cur: RlimT,
+        rlim_max: RlimT,
+    }
+    extern "C" {
+        fn getrlimit(resource: c_int, rlim: *mut Rlimit) -> c_int;
+        fn setrlimit(resource: c_int, rlim: *const Rlimit) -> c_int;
+    }
+
+    let mut limit = Rlimit { rlim_cur: 0, rlim_max: 0 };
+    unsafe {
+        if getrlimit(RLIMIT_NOFILE, &mut limit) == 0 && limit.rlim_cur < WANTED_OPEN_FILES {
+            limit.rlim_cur = WANTED_OPEN_FILES.min(limit.rlim_max);
+            setrlimit(RLIMIT_NOFILE, &limit);
+        }
+    }
 }
 
 /// Internal helper for [`app_main!`]. Emits the boxed event-handler
@@ -457,6 +536,10 @@ macro_rules! app_main {
                 return;
             }
             $crate::startup_trace("pre_start (objc classes)");
+            $crate::set_init_process(<$app as AppMain>::init_process);
+            // iOS runs it from the app delegate, before launch finishes.
+            #[cfg(not(target_os = "ios"))]
+            $crate::run_init_process();
 
             // The event-handler closure (which captures `app` and
             // `app_value` Rcs internally) is shared across all four
@@ -507,6 +590,17 @@ macro_rules! app_main {
 
         #[cfg(target_os = "android")]
         #[no_mangle]
+        pub unsafe extern "C" fn Java_dev_makepad_android_MakepadNative_onProcessStart(
+            env: *mut std::ffi::c_void,
+            _: *const std::ffi::c_void,
+            app_context: *const std::ffi::c_void,
+        ) {
+            $crate::set_init_process(<$app as AppMain>::init_process);
+            $crate::os::linux::android::android_background::process_start(env, app_context);
+        }
+
+        #[cfg(target_os = "android")]
+        #[no_mangle]
         pub unsafe extern "C" fn Java_dev_makepad_android_MakepadNative_activityOnCreate(
             _: *const std::ffi::c_void,
             _: *const std::ffi::c_void,
@@ -535,6 +629,8 @@ macro_rules! app_main {
             exports: $crate::napi_ohos::JsObject,
             env: $crate::napi_ohos::Env,
         ) -> $crate::napi_ohos::Result<()> {
+            $crate::set_init_process(<$app as AppMain>::init_process);
+            $crate::run_init_process();
             Cx::ohos_init(exports, env, || {
                 let mut cx = Box::new($crate::new_cx_with_font_set(
                     $crate::_app_main_event_closure!($app, $configure),
@@ -555,6 +651,8 @@ macro_rules! app_main {
         #[cfg(target_arch = "wasm32")]
         pub extern "C" fn create_wasm_app() -> u32 {
             Cx::init_log();
+            $crate::set_init_process(<$app as AppMain>::init_process);
+            $crate::run_init_process();
             let mut cx = Box::new($crate::new_cx_with_font_set(
                 $crate::_app_main_event_closure!($app, $configure),
                 $font_set,

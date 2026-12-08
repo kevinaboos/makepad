@@ -170,6 +170,9 @@ impl Cx {
     /// action is silently discarded. A background thread (a tokio task, a
     /// `robius-*` crate callback, etc.) racing app teardown is normal and
     /// must not panic the whole process.
+    ///
+    /// Actions posted before `Event::Startup` are dropped too, on every platform,
+    /// so the app never gets one from before its UI existed.
     pub fn post_action(action: impl ActionTrait + Send) {
         let Ok(mut sender_guard) = ACTION_SENDER_GLOBAL.lock() else {
             // The mutex is poisoned (a thread panicked while holding it).

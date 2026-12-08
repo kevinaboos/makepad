@@ -288,6 +288,12 @@ pub enum CxOsOp {
     CloseWindow(WindowId),
     MinimizeWindow(WindowId),
     Deminiaturize(WindowId),
+    /// Brings the window to the front with focus, un-minimizing it only if it's minimized.
+    /// The token is the xdg-activation token or X11 startup id the request came with, if any.
+    ActivateWindow {
+        window_id: WindowId,
+        activation_token: Option<String>,
+    },
     MaximizeWindow(WindowId),
     FullscreenWindow(WindowId),
     NormalizeWindow(WindowId),
@@ -505,6 +511,7 @@ impl std::fmt::Debug for CxOsOp {
             Self::CloseWindow(..) => write!(f, "CloseWindow"),
             Self::MinimizeWindow(..) => write!(f, "MinimizeWindow"),
             Self::Deminiaturize(..) => write!(f, "Deminiaturize"),
+            Self::ActivateWindow { .. } => write!(f, "ActivateWindow"),
             Self::MaximizeWindow(..) => write!(f, "MaximizeWindow"),
             Self::FullscreenWindow(..) => write!(f, "FullscreenWindow"),
             Self::NormalizeWindow(..) => write!(f, "NormalizeWindow"),

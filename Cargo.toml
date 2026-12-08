@@ -304,6 +304,7 @@ workspace.resolver = "2"
 bitflags = { path = "libs/bitflags" }
 smallvec = { path = "libs/smallvec" }
 windows-link = { path = "libs/windows/windows-link" }
+makepad-android-state = { path = "libs/android_state" }
 
 [profile.small]
 inherits = "release"

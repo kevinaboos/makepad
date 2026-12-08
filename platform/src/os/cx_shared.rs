@@ -1449,6 +1449,9 @@ impl Cx {
             // The workers boot now, before the app exists, so the first job
             // never waits for a thread (a Web Worker takes hundreds of ms).
             self.warm_task_pool();
+            // Actions posted before the app existed are dropped on every platform, as
+            // `Cx::post_action` promises, so a late UI never gets stale ones.
+            while self.action_receiver.try_recv().is_ok() {}
         }
         if !matches!(event, Event::Shutdown) {
             crate::thread::service_scheduler(self, event);

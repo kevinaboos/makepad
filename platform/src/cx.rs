@@ -2,6 +2,7 @@ use {
     crate::{
         action::ActionsBuf,
         action::{ActionSend, ACTION_SENDER_GLOBAL},
+        app_activity::AppActivity,
         area::Area,
         component::ComponentRegistries,
         cx_api::CxOsOp,
@@ -218,6 +219,7 @@ pub struct Cx {
     /// `WindowGeomChange` events queued up during an event dispatch.
     pub(crate) pending_window_geom_changes: Vec<WindowGeomChangeEvent>,
     pub(crate) clear_hover_queued: bool,
+    pub(crate) app_activity: AppActivity,
 
     pub debug: Debug,
 
@@ -1047,6 +1049,7 @@ impl Cx {
             live_edit_apply: Apply::Reload,
             pending_window_geom_changes: Default::default(),
             clear_hover_queued: false,
+            app_activity: Default::default(),
 
             widget_tree_dump_requests: Default::default(),
             widget_snapshot_requests: Default::default(),

@@ -69,9 +69,11 @@ pub mod linux_input;
 #[path = "os/linux/gpu.rs"]
 pub mod linux_gpu;
 
+mod app_activity;
 #[cfg(all(not(gpusim), not(linux_direct), any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 mod app_icon;
 mod area;
+mod background_launch;
 pub mod component;
 mod component_list;
 mod component_map;
@@ -121,7 +123,8 @@ pub mod screen_capture;
 pub mod audio_output_tap;
 pub mod shader_error;
 pub use crate::app_main::{
-    new_cx_with_font_set, resolve_studio_http, should_run_stdin_loop_from_env,
+    new_cx_with_font_set, resolve_studio_http, run_init_process, set_init_process,
+    should_run_stdin_loop_from_env,
 };
 // Working-tree startup instrumentation (`MAKEPAD_TRACE=startup`).
 pub use crate::cx::{

@@ -1623,6 +1623,13 @@ impl WindowRef {
         }
     }
 
+    /// See `WindowHandle::activate`.
+    pub fn activate(&self, cx: &mut Cx, activation_token: Option<String>) {
+        if let Some(inner) = self.borrow() {
+            inner.window.handle.activate(cx, activation_token);
+        }
+    }
+
     /// Close the window through the platform, the way its own caption
     /// button does — the app sees the ordinary window-close path.
     pub fn close(&self, cx: &mut Cx) {

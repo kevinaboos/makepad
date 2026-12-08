@@ -3,6 +3,7 @@ pub mod acamera_sys;
 pub mod amidi_sys;
 pub mod android;
 pub mod android_audio;
+pub mod android_background;
 pub mod android_camera;
 pub mod android_camera_player;
 pub mod android_file_dialog;

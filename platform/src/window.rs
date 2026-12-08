@@ -714,6 +714,27 @@ impl WindowHandle {
         cx.push_unique_platform_op(CxOsOp::MinimizeWindow(self.window_id()));
     }
 
+    /// Brings the window to the front with focus, creating it if it was never created or was closed;
+    /// maximized and fullscreen states never change. Call it right as you handle the user's request
+    /// (a notification click), with its token if it had one, since tokens go stale fast.
+    pub fn activate(&self, cx: &mut Cx, activation_token: Option<String>) {
+        let window_id = self.window_id();
+        let window = &cx.windows[window_id];
+        if !window.is_created {
+            // Creating a window shows it with focus, which is all activating asks for. Popups are
+            // left to their owner, who knows where they go.
+            let is_create_queued = cx
+                .platform_ops
+                .iter()
+                .any(|request| matches!(request, CxOsOp::CreateWindow(id) if *id == window_id));
+            if !window.is_popup && !is_create_queued {
+                cx.platform_ops.push_back(CxOsOp::CreateWindow(window_id));
+            }
+            return;
+        }
+        cx.push_unique_platform_op(CxOsOp::ActivateWindow { window_id, activation_token });
+    }
+
     pub fn maximize(&mut self, cx: &mut Cx) {
         cx.push_unique_platform_op(CxOsOp::MaximizeWindow(self.window_id()));
     }
