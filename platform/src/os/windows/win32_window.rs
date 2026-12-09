@@ -1259,6 +1259,14 @@ impl Win32Window {
                     window.send_move_event();
                 }
             }
+            // WM_ENDSESSION (0x0016): a shutdown, restart or sign-out gets no WM_CLOSE, and Windows
+            // can end the process once we return, so the app gets its Shutdown before that.
+            0x0016 => {
+                if wparam.0 != 0 {
+                    window.do_callback(Win32Event::EndSession);
+                }
+                return LRESULT(0);
+            }
             WM_CLOSE => {
                 // close requested
                 let accept_close = Rc::new(Cell::new(true));

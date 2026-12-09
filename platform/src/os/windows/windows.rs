@@ -357,6 +357,10 @@ impl Cx {
                     crate::remote::note_window_close_requested(window_id.id());
                 }
             }
+            Win32Event::EndSession => {
+                self.call_event_handler(&Event::Shutdown);
+                return EventFlow::Exit;
+            }
             Win32Event::TextInput(e) => self.call_event_handler(&Event::TextInput(e)),
             Win32Event::Drag(window_id, mut e) => {
                 self.dpi_override_scale(&mut e.abs, window_id);

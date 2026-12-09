@@ -38,6 +38,8 @@ pub enum Win32Event {
 
     WindowDragQuery(WindowDragQueryEvent),
     WindowCloseRequested(WindowCloseRequestedEvent),
+    /// Windows is ending the session, and it can end this process as soon as we've handled this.
+    EndSession,
     TextInput(TextInputEvent),
     Drag(WindowId, DragEvent),
     Drop(WindowId, DropEvent),
