@@ -160,6 +160,7 @@ pub trait KeepAliveHandle: Send + Sync + 'static {
 pub type IntentHandler = Arc<dyn Fn(RawIntent) + Send + Sync>;
 
 /// Routes intents with this action to `handler`, called on the main thread; keep it quick.
+/// Register it at process start (`AppMain::init_process`), since unhandled intents are dropped.
 /// Returns false, keeping the first one, if the action already has a handler.
 pub fn register_intent_handler(
     action: &'static str,
@@ -185,6 +186,7 @@ pub trait JobHandle: Send + Sync + 'static {
     /// constraint): on the main thread, or right away if that already happened.
     fn on_stopping(&self, f: Box<dyn FnOnce() + Send>);
     /// Tells Android the job is done, `retry` asking for another run.
+    /// If Android stopped it first, it runs again anyway, so `retry` changes nothing.
     fn finish(self: Box<Self>, retry: bool);
 }
 
@@ -192,6 +194,7 @@ pub trait JobHandle: Send + Sync + 'static {
 pub type JobHandler = Arc<dyn Fn(RawJob) + Send + Sync>;
 
 /// Routes jobs with this id to `handler`, called on the main thread; false if the id is taken.
+/// Register it at process start (`AppMain::init_process`), since unhandled jobs are dropped.
 pub fn register_job_handler(job_id: i32, handler: impl Fn(RawJob) + Send + Sync + 'static) -> bool {
     register(&JOB_HANDLERS, job_id, Arc::new(handler))
 }
