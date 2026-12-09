@@ -409,7 +409,8 @@ pub fn get_linked_packages(
     let mut metadata_args = vec!["metadata", "--format-version", "1"];
     metadata_args.extend(platform_args.iter().map(String::as_str));
     metadata_args.extend(resolve_args.iter().map(String::as_str));
-    let mut packages = CargoMetadata::deserialize_json_lenient(&run_cargo(&cwd, &metadata_args)?)
+    let metadata_json = run_command(Command::new("cargo").args(&metadata_args).current_dir(&cwd))?;
+    let mut packages = CargoMetadata::deserialize_json_lenient(&metadata_json)
         .map_err(|err| format!("Unable to parse cargo metadata: {err:?}"))?
         .packages;
 
@@ -432,7 +433,7 @@ pub fn get_linked_packages(
             &target_arg,
         ];
         tree_args.extend(resolve_args.iter().map(String::as_str));
-        for line in run_cargo(&cwd, &tree_args)?.lines() {
+        for line in run_command(Command::new("cargo").args(&tree_args).current_dir(&cwd))?.lines() {
             // Each line is `name vX.Y.Z`, then `(dir)` for a path package or `(url)` for a git one,
             // then `(*)` if its dependencies were listed further up.
             let line = line.trim();
@@ -464,9 +465,15 @@ pub fn get_linked_packages(
                             .and_then(|manifest| Path::new(manifest).parent())
                             == Some(Path::new(dir))
                     }
-                    (Some(url), Some(git)) => {
-                        git.strip_prefix("git+").is_some_and(|git| git.starts_with(url))
-                    }
+                    // `cargo tree` URL-encodes a branch, tag or rev and metadata doesn't, so we
+                    // compare just the repo and commit.
+                    (Some(url), Some(git)) => url
+                        .rsplit_once('#')
+                        .zip(git.strip_prefix("git+").and_then(|git| git.rsplit_once('#')))
+                        .is_some_and(|((url, commit), (git_url, git_commit))| {
+                            url.split('?').next() == git_url.split('?').next()
+                                && git_commit.starts_with(commit)
+                        }),
                     _ => false,
                 })
                 .collect();
@@ -492,22 +499,16 @@ pub fn get_linked_packages(
     Ok(linked)
 }
 
-/// Runs cargo in `cwd` and returns what it printed to stdout.
-fn run_cargo(cwd: &Path, args: &[&str]) -> Result<String, String> {
-    let output = Command::new("cargo")
-        .args(args)
-        .current_dir(cwd)
-        .output()
-        .map_err(|err| format!("Unable to run cargo {}: {err}", args[0]))?;
+/// Runs `command` and returns what it printed to stdout.
+pub fn run_command(command: &mut Command) -> Result<String, String> {
+    let output = command.output()
+        .map_err(|e| format!("Cannot run {}: {e}", command.get_program().to_string_lossy()))?;
     if !output.status.success() {
-        return Err(format!(
-            "cargo {} failed: {}",
-            args[0],
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
+        return Err(format!("{} failed ({}): {}{}",
+            command.get_program().to_string_lossy(), output.status,
+            String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr)));
     }
-    String::from_utf8(output.stdout)
-        .map_err(|err| format!("cargo {} returned invalid UTF-8: {err}", args[0]))
+    String::from_utf8(output.stdout).map_err(|e| format!("Tool output is not UTF-8: {e}"))
 }
 
 /// Whether `name` can go as is into a manifest attribute or a tool's arguments: ASCII letters,
@@ -746,7 +747,11 @@ fn resolve_wasm_binary_name_from_metadata(
 pub fn get_wasm_binary_name(build_crate: &str, args: &[String]) -> Result<String, String> {
     let cwd = std::env::current_dir()
         .map_err(|err| format!("Unable to determine current directory: {err}"))?;
-    let metadata_json = run_cargo(&cwd, &["metadata", "--format-version", "1", "--no-deps"])?;
+    let metadata_json = run_command(
+        Command::new("cargo")
+            .args(["metadata", "--format-version", "1", "--no-deps"])
+            .current_dir(cwd),
+    )?;
     resolve_wasm_binary_name_from_metadata(&metadata_json, build_crate, args)
 }
 

@@ -11,7 +11,8 @@ public class MakepadNative {
         System.loadLibrary("makepad");
     }
 
-    // process start, for every component, then intents and jobs for MakepadBackground
+    // process start, for every component, intents for MakepadBackground and MakepadIntentActivity,
+    // then works and jobs for MakepadBackground
     public static native void onProcessStart(Context appContext);
     public static native long onIntent(Intent intent, int source, long workId);
     public static native void onWorkExpiring(long rustWork);
