@@ -416,7 +416,6 @@ pub fn define_ios_app_delegate() -> *const Class {
         _: ObjcId,
         _: ObjcId,
     ) -> BOOL {
-        crate::app_main::run_init_process();
         with_ios_app(|app| app.did_finish_launching_with_options());
         YES
     }

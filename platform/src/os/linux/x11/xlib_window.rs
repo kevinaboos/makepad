@@ -593,7 +593,67 @@ impl XlibWindow {
         // Source 1 means an app asks, which the window manager weighs against `time`.
         self.send_root_message(atoms.net_active_window, [1, time as c_long, 0, 0, 0]);
         if let Some(token) = activation_token {
-            xlib_app.send_startup_complete(token);
+            // The startup-notification spec's "remove" message ends the startup, so the desktop's
+            // launch feedback stops now rather than at its timeout.
+            let mut message = String::from("remove: ID=");
+            for c in token.chars() {
+                if matches!(c, ' ' | '"' | '\\') {
+                    message.push('\\');
+                }
+                message.push(c);
+            }
+            // The message goes out with its NUL, in 20-byte pieces, the last one zero-padded.
+            let mut message = message.into_bytes();
+            message.push(0);
+            unsafe {
+                let screen = x11_sys::XDefaultScreen(xlib_app.display);
+                let root_window = x11_sys::XRootWindow(xlib_app.display, screen);
+                // libsn sends from a throwaway window too, so receivers can't mix our pieces up.
+                let mut attributes: x11_sys::XSetWindowAttributes = mem::zeroed();
+                attributes.override_redirect = x11_sys::True as c_int;
+                attributes.event_mask =
+                    (x11_sys::PropertyChangeMask | x11_sys::StructureNotifyMask) as c_long;
+                let sender = x11_sys::XCreateWindow(
+                    xlib_app.display,
+                    root_window,
+                    -100,
+                    -100,
+                    1,
+                    1,
+                    0,
+                    x11_sys::CopyFromParent as c_int,
+                    x11_sys::CopyFromParent,
+                    ptr::null_mut(),
+                    (x11_sys::CWOverrideRedirect | x11_sys::CWEventMask) as c_ulong,
+                    &mut attributes,
+                );
+                let mut message_type = atoms.net_startup_info_begin;
+                for piece in message.chunks(20) {
+                    let mut bytes = [0 as c_char; 20];
+                    for (byte, source) in bytes.iter_mut().zip(piece) {
+                        *byte = *source as c_char;
+                    }
+                    let mut xclient = x11_sys::XClientMessageEvent {
+                        type_: x11_sys::ClientMessage as i32,
+                        serial: 0,
+                        send_event: 0,
+                        display: xlib_app.display,
+                        window: sender,
+                        message_type,
+                        format: 8,
+                        data: x11_sys::XClientMessageEvent__bindgen_ty_1 { b: bytes },
+                    };
+                    x11_sys::XSendEvent(
+                        xlib_app.display,
+                        root_window,
+                        0,
+                        x11_sys::PropertyChangeMask as c_long,
+                        &mut xclient as *mut _ as *mut x11_sys::XEvent,
+                    );
+                    message_type = atoms.net_startup_info;
+                }
+                x11_sys::XDestroyWindow(xlib_app.display, sender);
+            }
         }
         unsafe {
             x11_sys::XFlush(xlib_app.display);

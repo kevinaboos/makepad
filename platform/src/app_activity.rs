@@ -11,7 +11,8 @@ pub(crate) struct AppActivity {
 }
 
 impl Cx {
-    /// Whether the user is using this app right now; false in a background launch.
+    /// Whether the user is using this app right now. It's false in a background launch, and always false
+    /// where the backend doesn't report it: web, OpenHarmony, tvOS, Linux DRM and Studio-hosted runs.
     pub fn is_app_active(&self) -> bool {
         self.app_activity.is_active
     }

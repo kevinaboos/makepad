@@ -175,7 +175,25 @@ pub fn define_app_delegate() -> *const Class {
     }
 
     extern "C" fn application_did_finish_launching(_: &Object, _: Sel, notification: ObjcId) {
-        let is_background = unsafe { is_notification_action_launch(notification) };
+        // A launch for a notification's button, reply or dismissal is a background one. A tap on its
+        // body, or anything we can't read that way, is a normal launch, so in doubt we show the UI.
+        let is_background = Class::get("UNNotificationResponse").is_some_and(|response_class| unsafe {
+            let user_info: ObjcId = msg_send![notification, userInfo];
+            if user_info == nil {
+                return false;
+            }
+            let response: ObjcId = msg_send![user_info, objectForKey: NSApplicationLaunchUserNotificationKey];
+            if response == nil {
+                return false;
+            }
+            // A reply's UNTextInputNotificationResponse is a kind of UNNotificationResponse too.
+            let is_response: bool = msg_send![response, isKindOfClass: response_class];
+            if !is_response {
+                return false;
+            }
+            let action_id: ObjcId = msg_send![response, actionIdentifier];
+            action_id != nil && nsstring_to_string(action_id) != "com.apple.UNNotificationDefaultActionIdentifier"
+        });
         // A panic in `Event::Startup` can't unwind through AppKit, so the event loop sends this on.
         with_macos_app(|app| app.launch_finished = Some(is_background));
         wake_event_loop();
@@ -213,30 +231,6 @@ pub fn define_app_delegate() -> *const Class {
 #[link(name = "AppKit", kind = "framework")]
 extern "C" {
     static NSApplicationLaunchUserNotificationKey: ObjcId;
-}
-
-/// Whether macOS launched us for a notification's button, reply or dismissal rather than a tap on
-/// its body. Anything we can't read that way is a normal launch, so in doubt we show the UI.
-unsafe fn is_notification_action_launch(notification: ObjcId) -> bool {
-    // Nothing can have launched us for a notification response if UserNotifications isn't loaded.
-    let Some(response_class) = Class::get("UNNotificationResponse") else {
-        return false;
-    };
-    let user_info: ObjcId = msg_send![notification, userInfo];
-    if user_info == nil {
-        return false;
-    }
-    let response: ObjcId = msg_send![user_info, objectForKey: NSApplicationLaunchUserNotificationKey];
-    if response == nil {
-        return false;
-    }
-    // A reply's UNTextInputNotificationResponse is a kind of UNNotificationResponse too.
-    let is_response: bool = msg_send![response, isKindOfClass: response_class];
-    if !is_response {
-        return false;
-    }
-    let action_id: ObjcId = msg_send![response, actionIdentifier];
-    action_id != nil && nsstring_to_string(action_id) != "com.apple.UNNotificationDefaultActionIdentifier"
 }
 
 pub fn define_menu_target_class() -> *const Class {

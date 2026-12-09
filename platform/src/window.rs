@@ -721,16 +721,21 @@ impl WindowHandle {
         let window_id = self.window_id();
         let window = &cx.windows[window_id];
         if !window.is_created {
-            // Creating a window shows it with focus, which is all activating asks for. Popups are
-            // left to their owner, who knows where they go.
+            // Popups are left to their owner, who knows where they go.
+            if window.is_popup {
+                return;
+            }
             let is_create_queued = cx
                 .platform_ops
                 .iter()
                 .any(|request| matches!(request, CxOsOp::CreateWindow(id) if *id == window_id));
-            if !window.is_popup && !is_create_queued {
+            if !is_create_queued {
                 cx.platform_ops.push_back(CxOsOp::CreateWindow(window_id));
             }
-            return;
+            // A new window shows with focus, but stricter desktops only let it take focus with the token.
+            if activation_token.is_none() {
+                return;
+            }
         }
         cx.push_unique_platform_op(CxOsOp::ActivateWindow { window_id, activation_token });
     }

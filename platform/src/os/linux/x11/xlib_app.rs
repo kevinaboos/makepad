@@ -1687,70 +1687,6 @@ impl XlibApp {
         x11_sys::XSetSelectionOwner(self.display, self.atoms.primary, window_id, time);
         x11_sys::XFlush(self.display);
     }
-
-    /// Ends the startup sequence `startup_id` names, so the desktop's launch feedback stops now
-    /// rather than at its timeout. That's the startup-notification spec's "remove" message.
-    pub fn send_startup_complete(&self, startup_id: &str) {
-        let mut message = String::from("remove: ID=");
-        for c in startup_id.chars() {
-            if matches!(c, ' ' | '"' | '\\') {
-                message.push('\\');
-            }
-            message.push(c);
-        }
-        // The message goes out with its NUL, in 20-byte pieces, the last one zero-padded.
-        let mut message = message.into_bytes();
-        message.push(0);
-        unsafe {
-            let screen = x11_sys::XDefaultScreen(self.display);
-            let root_window = x11_sys::XRootWindow(self.display, screen);
-            // libsn sends from a throwaway window too, so receivers can't mix our pieces up.
-            let mut attributes: x11_sys::XSetWindowAttributes = mem::zeroed();
-            attributes.override_redirect = x11_sys::True as c_int;
-            attributes.event_mask =
-                (x11_sys::PropertyChangeMask | x11_sys::StructureNotifyMask) as c_long;
-            let sender = x11_sys::XCreateWindow(
-                self.display,
-                root_window,
-                -100,
-                -100,
-                1,
-                1,
-                0,
-                x11_sys::CopyFromParent as c_int,
-                x11_sys::CopyFromParent,
-                ptr::null_mut(),
-                (x11_sys::CWOverrideRedirect | x11_sys::CWEventMask) as c_ulong,
-                &mut attributes,
-            );
-            let mut message_type = self.atoms.net_startup_info_begin;
-            for piece in message.chunks(20) {
-                let mut bytes = [0 as c_char; 20];
-                for (byte, source) in bytes.iter_mut().zip(piece) {
-                    *byte = *source as c_char;
-                }
-                let mut xclient = x11_sys::XClientMessageEvent {
-                    type_: x11_sys::ClientMessage as i32,
-                    serial: 0,
-                    send_event: 0,
-                    display: self.display,
-                    window: sender,
-                    message_type,
-                    format: 8,
-                    data: x11_sys::XClientMessageEvent__bindgen_ty_1 { b: bytes },
-                };
-                x11_sys::XSendEvent(
-                    self.display,
-                    root_window,
-                    0,
-                    x11_sys::PropertyChangeMask as c_long,
-                    &mut xclient as *mut _ as *mut x11_sys::XEvent,
-                );
-                message_type = self.atoms.net_startup_info;
-            }
-            x11_sys::XDestroyWindow(self.display, sender);
-        }
-    }
 }
 
 pub struct XlibAtoms {
@@ -1857,14 +1793,26 @@ impl XlibAtoms {
                     "_NET_WM_STATE_FULLSCREEN\0".as_ptr() as *const _,
                     0,
                 ),
-                net_active_window: x11_sys::XInternAtom(display, c"_NET_ACTIVE_WINDOW".as_ptr(), 0),
-                net_startup_id: x11_sys::XInternAtom(display, c"_NET_STARTUP_ID".as_ptr(), 0),
-                net_startup_info_begin: x11_sys::XInternAtom(
+                net_active_window: x11_sys::XInternAtom(
                     display,
-                    c"_NET_STARTUP_INFO_BEGIN".as_ptr(),
+                    "_NET_ACTIVE_WINDOW\0".as_ptr() as *const _,
                     0,
                 ),
-                net_startup_info: x11_sys::XInternAtom(display, c"_NET_STARTUP_INFO".as_ptr(), 0),
+                net_startup_id: x11_sys::XInternAtom(
+                    display,
+                    "_NET_STARTUP_ID\0".as_ptr() as *const _,
+                    0,
+                ),
+                net_startup_info_begin: x11_sys::XInternAtom(
+                    display,
+                    "_NET_STARTUP_INFO_BEGIN\0".as_ptr() as *const _,
+                    0,
+                ),
+                net_startup_info: x11_sys::XInternAtom(
+                    display,
+                    "_NET_STARTUP_INFO\0".as_ptr() as *const _,
+                    0,
+                ),
                 targets: x11_sys::XInternAtom(display, "TARGETS\0".as_ptr() as *const _, 0),
                 string: x11_sys::XInternAtom(display, "STRING\0".as_ptr() as *const _, 0),
                 utf8_string: x11_sys::XInternAtom(display, "UTF8_STRING\0".as_ptr() as *const _, 0),
