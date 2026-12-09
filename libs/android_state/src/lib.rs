@@ -141,21 +141,10 @@ pub const INTENT_ACTIVITY_CLASS: &str = "dev.makepad.android.MakepadIntentActivi
 /// The `JobService` that hands each job to the handler registered for its job id.
 pub const JOB_SERVICE_CLASS: &str = "dev.makepad.android.MakepadJobService";
 
-/// Which of Makepad's components received an intent.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum IntentSource {
-    /// The [`INTENT_RECEIVER_CLASS`] receiver got a broadcast.
-    Receiver,
-    /// The [`INTENT_ACTIVITY_CLASS`] activity was started, as a notification tap does.
-    Activity,
-}
-
 /// An intent one of Makepad's components got; `env` and `intent` are only valid during the call.
 pub struct RawIntent {
     pub env: *mut jni_sys::JNIEnv,
     pub intent: jni_sys::jobject,
-    pub source: IntentSource,
     /// Receiver deliveries: holds the process while it lives.
     pub keep_alive: Option<Box<dyn KeepAliveHandle>>,
 }
@@ -187,8 +176,6 @@ pub fn get_intent_handler(action: &str) -> Option<IntentHandler> {
 
 /// A job Makepad's job service started, for the handler registered for its id.
 pub struct RawJob {
-    pub job_id: i32,
-    pub is_expedited: bool,
     pub handle: Box<dyn JobHandle>,
 }
 

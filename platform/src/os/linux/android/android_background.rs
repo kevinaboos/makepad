@@ -3,7 +3,7 @@
 
 use {
     crate::cx::Cx,
-    makepad_android_state::{IntentSource, JobHandle, KeepAliveHandle, RawIntent, RawJob},
+    makepad_android_state::{JobHandle, KeepAliveHandle, RawIntent, RawJob},
     makepad_jni_sys as jni_sys,
     std::{
         ffi::{c_void, CStr},
@@ -133,16 +133,34 @@ fn run_callbacks(callbacks: Vec<Box<dyn FnOnce() + Send>>, what: &str) {
     }
 }
 
+/// The callbacks for something the OS does at most once, like taking the running time back.
+#[derive(Default)]
+struct OsCallbacks {
+    has_fired: bool,
+    callbacks: Vec<Box<dyn FnOnce() + Send>>,
+}
+
+impl OsCallbacks {
+    /// Keeps `f` for when the OS fires, or hands it back to run once unlocked if it already did.
+    fn add(&mut self, f: Box<dyn FnOnce() + Send>) -> Option<Box<dyn FnOnce() + Send>> {
+        if self.has_fired {
+            return Some(f);
+        }
+        self.callbacks.push(f);
+        None
+    }
+
+    /// The OS fired, so we hand back the callbacks for the caller to run once unlocked.
+    fn take_on_fire(&mut self) -> Vec<Box<dyn FnOnce() + Send>> {
+        self.has_fired = true;
+        std::mem::take(&mut self.callbacks)
+    }
+}
+
 /// The work a broadcast started; Java holds the process for it until the last keep-alive drops.
 struct Work {
     id: jni_sys::jlong,
-    expiring: Mutex<Expiring>,
-}
-
-#[derive(Default)]
-struct Expiring {
-    has_expired: bool,
-    callbacks: Vec<Box<dyn FnOnce() + Send>>,
+    expiring: Mutex<OsCallbacks>,
 }
 
 impl Drop for Work {
@@ -158,12 +176,9 @@ struct KeepAlive(Arc<Work>);
 
 impl KeepAliveHandle for KeepAlive {
     fn on_expiring(&self, f: Box<dyn FnOnce() + Send>) {
-        let mut expiring = lock(&self.0.expiring);
-        if expiring.has_expired {
-            drop(expiring);
+        let late = lock(&self.0.expiring).add(f);
+        if let Some(f) = late {
             f();
-        } else {
-            expiring.callbacks.push(f);
         }
     }
 }
@@ -178,8 +193,7 @@ struct JobInner {
 struct JobProgress {
     /// Once the holder finished the job: whether it asked for another run.
     finished_with_retry: Option<bool>,
-    is_stopping: bool,
-    on_stopping: Vec<Box<dyn FnOnce() + Send>>,
+    on_stopping: OsCallbacks,
 }
 
 impl JobInner {
@@ -208,12 +222,9 @@ struct Job(Arc<JobInner>);
 
 impl JobHandle for Job {
     fn on_stopping(&self, f: Box<dyn FnOnce() + Send>) {
-        let mut progress = lock(&self.0.progress);
-        if progress.is_stopping {
-            drop(progress);
+        let late = lock(&self.0.progress).on_stopping.add(f);
+        if let Some(f) = late {
             f();
-        } else {
-            progress.on_stopping.push(f);
         }
     }
 
@@ -272,18 +283,14 @@ unsafe extern "C" fn Java_dev_makepad_android_MakepadNative_onIntent(
         }
         return 0;
     };
-    let (source, work) = match source {
-        SOURCE_RECEIVER => (
-            IntentSource::Receiver,
-            Some(Arc::new(Work { id: work_id, expiring: Mutex::default() })),
-        ),
-        SOURCE_ACTIVITY => (IntentSource::Activity, None),
+    let work = match source {
+        SOURCE_RECEIVER => Some(Arc::new(Work { id: work_id, expiring: Mutex::default() })),
+        SOURCE_ACTIVITY => None,
         _ => return 0,
     };
     let raw_intent = RawIntent {
         env,
         intent,
-        source,
         keep_alive: work.clone().map(|work| Box::new(KeepAlive(work)) as Box<dyn KeepAliveHandle>),
     };
     let result = catch_unwind(AssertUnwindSafe(|| handler(raw_intent)));
@@ -310,11 +317,7 @@ unsafe extern "C" fn Java_dev_makepad_android_MakepadNative_onWorkExpiring(
     let Some(work) = work.upgrade() else {
         return;
     };
-    let callbacks = {
-        let mut expiring = lock(&work.expiring);
-        expiring.has_expired = true;
-        std::mem::take(&mut expiring.callbacks)
-    };
+    let callbacks = lock(&work.expiring).take_on_fire();
     run_callbacks(callbacks, "keep-alive expiry");
     clear_exception(env);
 }
@@ -335,7 +338,6 @@ unsafe extern "C" fn Java_dev_makepad_android_MakepadNative_onJobStart(
     env: *mut jni_sys::JNIEnv,
     _: jni_sys::jclass,
     job_id: jni_sys::jint,
-    is_expedited: jni_sys::jboolean,
     java_job_id: jni_sys::jlong,
 ) -> jni_sys::jlong {
     let Some(handler) = makepad_android_state::get_job_handler(job_id) else {
@@ -343,11 +345,7 @@ unsafe extern "C" fn Java_dev_makepad_android_MakepadNative_onJobStart(
         return 0;
     };
     let job = Arc::new(JobInner { java_job_id, progress: Mutex::default() });
-    let raw_job = RawJob {
-        job_id,
-        is_expedited: is_expedited != 0,
-        handle: Box::new(Job(job.clone())),
-    };
+    let raw_job = RawJob { handle: Box::new(Job(job.clone())) };
     if catch_unwind(AssertUnwindSafe(|| handler(raw_job))).is_err() {
         crate::error!("The handler for Android job {job_id} panicked");
     }
@@ -370,8 +368,7 @@ unsafe extern "C" fn Java_dev_makepad_android_MakepadNative_onJobStopping(
         if let Some(retry) = progress.finished_with_retry {
             return retry as jni_sys::jboolean;
         }
-        progress.is_stopping = true;
-        std::mem::take(&mut progress.on_stopping)
+        progress.on_stopping.take_on_fire()
     };
     run_callbacks(callbacks, "job stop");
     clear_exception(env);

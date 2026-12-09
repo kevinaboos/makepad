@@ -16,7 +16,7 @@ public class MakepadNative {
     public static native long onIntent(Intent intent, int source, long workId);
     public static native void onWorkExpiring(long rustWork);
     public static native void dropWork(long rustWork);
-    public static native long onJobStart(int jobId, boolean isExpedited, long javaJobId);
+    public static native long onJobStart(int jobId, long javaJobId);
     public static native boolean onJobStopping(long rustJob);
     public static native void dropJob(long rustJob);
 

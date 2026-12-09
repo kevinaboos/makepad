@@ -6,7 +6,6 @@ import android.content.BroadcastReceiver;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
-import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.Process;
@@ -81,7 +80,17 @@ final class MakepadBackground {
         // A process started for this broadcast has been on its clock since it started.
         long processStart = Process.getStartUptimeMillis();
         long clockStart = receivedAt - processStart < BROADCAST_LIMIT_MS ? processStart : receivedAt;
-        MAIN_HANDLER.postAtTime(() -> onHoldLimit(work), clockStart + HOLD_LIMIT_MS);
+        MAIN_HANDLER.postAtTime(() -> {
+            // The broadcast's time is nearly up, so we let it go; a work with nothing else holding the process expires.
+            if (WORKS.get(work.id) != work) {
+                return;
+            }
+            finishPending(work);
+            // A requested start already keeps the process at service priority until the service runs.
+            if (work.coveredBy == null && !work.isStartRequested) {
+                expire(work);
+            }
+        }, clockStart + HOLD_LIMIT_MS);
         try {
             ComponentName started = appContext.startService(new Intent(appContext, MakepadKeepAliveService.class));
             work.isStartRequested = started != null;
@@ -92,10 +101,6 @@ final class MakepadBackground {
             // There's no allowlist from a notification, or the user restricted the app.
             Log.w(LOG_TAG, "Couldn't start MakepadKeepAliveService, so this broadcast's work only gets seconds", e);
         }
-    }
-
-    static void dispatchActivity(Intent intent) {
-        MakepadNative.onIntent(intent, SOURCE_ACTIVITY, 0);
     }
 
     static void onServiceStarted(MakepadKeepAliveService service, int startId) {
@@ -143,18 +148,6 @@ final class MakepadBackground {
         });
     }
 
-    // The broadcast's time is nearly up, so we let it go; a work with nothing else holding the process expires.
-    private static void onHoldLimit(Work work) {
-        if (WORKS.get(work.id) != work) {
-            return;
-        }
-        finishPending(work);
-        // A requested start already keeps the process at service priority until the service runs.
-        if (work.coveredBy == null && !work.isStartRequested) {
-            expire(work);
-        }
-    }
-
     private static void finishPending(Work work) {
         if (work.pending != null) {
             work.pending.finish();
@@ -171,8 +164,7 @@ final class MakepadBackground {
 
     static boolean onJobStart(JobService service, JobParameters params) {
         long id = nextJobId++;
-        boolean isExpedited = Build.VERSION.SDK_INT >= 31 && params.isExpeditedJob();
-        long rust = MakepadNative.onJobStart(params.getJobId(), isExpedited, id);
+        long rust = MakepadNative.onJobStart(params.getJobId(), id);
         if (rust == 0) {
             // Nothing handles this job id, so Android drops the job.
             return false;

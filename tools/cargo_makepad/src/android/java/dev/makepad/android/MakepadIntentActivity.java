@@ -17,7 +17,7 @@ public final class MakepadIntentActivity extends Activity {
         boolean isFromHistory = (intent.getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0;
         if (savedInstanceState == null && !isFromHistory) {
             MakepadNative.onProcessStart(getApplicationContext());
-            MakepadBackground.dispatchActivity(intent);
+            MakepadNative.onIntent(intent, MakepadBackground.SOURCE_ACTIVITY, 0);
         }
         // Theme.NoDisplay requires finishing before onResume.
         finish();
