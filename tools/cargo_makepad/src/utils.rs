@@ -2,7 +2,7 @@ use crate::makepad_shell::*;
 use makepad_micro_serde::{DeJson, DeJsonErr, DeJsonState, JsonValue};
 use makepad_toml_parser::{parse_toml, Toml};
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     env,
     path::{Path, PathBuf},
     process::Command,
@@ -330,7 +330,7 @@ pub struct LinkedPackage {
 impl LinkedPackage {
     /// The lists of strings under `keys` in this package's `[package.metadata.<table>]`, or
     /// `None` if it has no such table. An unknown key or a value of another shape fails.
-    pub fn metadata_lists<const N: usize>(
+    pub fn get_metadata_lists<const N: usize>(
         &self,
         table: &str,
         keys: [&str; N],
@@ -367,88 +367,125 @@ impl LinkedPackage {
     }
 }
 
-/// Every package `build_crate` links into a build for `target`, resolved with the build's own
-/// feature flags. Build and dev dependencies and proc macros only run on the host, so they're left out.
+/// Every package `build_crate` links into a build for any of `targets`, resolved like the build.
+/// Build and dev dependencies and proc macros aren't part of the app, so they're left out.
 pub fn get_linked_packages(
     build_crate: &str,
-    target: &str,
+    targets: &[&str],
     args: &[String],
 ) -> Result<Vec<LinkedPackage>, String> {
     let cwd = std::env::current_dir()
         .map_err(|err| format!("Unable to determine current directory: {err}"))?;
-    let features = get_features_from_args(args);
-    let target_arg = format!("--target={target}");
-    let mut tree_args = vec![
-        "tree",
-        "--color",
-        "never",
-        "--prefix",
-        "none",
-        "--format",
-        "{p}",
-        "--edges",
-        "normal,no-proc-macro",
-        "-p",
-        build_crate,
-        &target_arg,
-    ];
-    tree_args.extend(features.iter().map(String::as_str));
-    let tree = cargo_stdout(&cwd, &tree_args)?;
+    // The build's flags that change what cargo resolves, or whether it may update Cargo.lock or go
+    // online. `-Z` flags stay out, since we run the default toolchain here, not the build's.
+    let mut resolve_args = Vec::new();
+    let mut cargo_args = args.iter();
+    while let Some(arg) = cargo_args.next() {
+        match arg.as_str() {
+            // Everything after `--` goes to rustc.
+            "--" => break,
+            "--all-features" | "--no-default-features" | "--locked" | "--frozen" | "--offline" => {
+                resolve_args.push(arg.clone());
+            }
+            "--features" | "-F" => {
+                resolve_args.extend(cargo_args.next().map(|list| format!("--features={list}")));
+            }
+            "--config" => {
+                resolve_args.extend(cargo_args.next().map(|config| format!("--config={config}")));
+            }
+            _ if arg.starts_with("--config=") => resolve_args.push(arg.clone()),
+            _ => {
+                let list = arg.strip_prefix("--features=").or_else(|| {
+                    arg.strip_prefix("-F")
+                        .map(|list| list.strip_prefix('=').unwrap_or(list))
+                });
+                resolve_args.extend(list.map(|list| format!("--features={list}")));
+            }
+        }
+    }
 
-    let platform_arg = format!("--filter-platform={target}");
-    let mut metadata_args = vec!["metadata", "--format-version", "1", &platform_arg];
-    metadata_args.extend(features.iter().map(String::as_str));
-    let mut packages = CargoMetadata::deserialize_json_lenient(&cargo_stdout(&cwd, &metadata_args)?)
+    let platform_args: Vec<String> =
+        targets.iter().map(|target| format!("--filter-platform={target}")).collect();
+    let mut metadata_args = vec!["metadata", "--format-version", "1"];
+    metadata_args.extend(platform_args.iter().map(String::as_str));
+    metadata_args.extend(resolve_args.iter().map(String::as_str));
+    let mut packages = CargoMetadata::deserialize_json_lenient(&run_cargo(&cwd, &metadata_args)?)
         .map_err(|err| format!("Unable to parse cargo metadata: {err:?}"))?
         .packages;
 
     let mut linked = Vec::new();
     let mut is_linked = vec![false; packages.len()];
-    for line in tree.lines() {
-        // Each line is `name vX.Y.Z`, then `(dir)` for a path package or `(url)` for a git one,
-        // then `(*)` if its dependencies were listed further up.
-        let line = line.trim();
-        let line = line.strip_suffix(" (*)").unwrap_or(line);
-        let mut parts = line.splitn(3, ' ');
-        let (Some(name), Some(version)) = (parts.next(), parts.next().and_then(|v| v.strip_prefix('v')))
-        else {
-            continue;
-        };
-        let mut candidates: Vec<usize> = (0..packages.len())
-            .filter(|&i| {
-                packages[i].name == name && packages[i].version.as_deref() == Some(version)
-            })
-            .collect();
-        // Two copies of one version can only be told apart by a path package's directory.
-        let dir = parts.next().and_then(|source| source.strip_prefix('(')?.strip_suffix(')'));
-        if let Some(dir) = dir.filter(|_| candidates.len() > 1) {
-            let in_dir: Vec<usize> = candidates
-                .iter()
-                .copied()
+    for target in targets {
+        let target_arg = format!("--target={target}");
+        let mut tree_args = vec![
+            "tree",
+            "--color",
+            "never",
+            "--prefix",
+            "none",
+            "--format",
+            "{p}",
+            "--edges",
+            "normal,no-proc-macro",
+            "-p",
+            build_crate,
+            &target_arg,
+        ];
+        tree_args.extend(resolve_args.iter().map(String::as_str));
+        for line in run_cargo(&cwd, &tree_args)?.lines() {
+            // Each line is `name vX.Y.Z`, then `(dir)` for a path package or `(url)` for a git one,
+            // then `(*)` if its dependencies were listed further up.
+            let line = line.trim();
+            let line = line.strip_suffix(" (*)").unwrap_or(line);
+            let mut parts = line.splitn(3, ' ');
+            let (Some(name), Some(version)) = (parts.next(), parts.next().and_then(|v| v.strip_prefix('v')))
+            else {
+                continue;
+            };
+            let mut candidates: Vec<usize> = (0..packages.len())
                 .filter(|&i| {
-                    packages[i]
-                        .manifest_path
-                        .as_deref()
-                        .and_then(|manifest| Path::new(manifest).parent())
-                        == Some(Path::new(dir))
+                    packages[i].name == name && packages[i].version.as_deref() == Some(version)
                 })
                 .collect();
-            if !in_dir.is_empty() {
-                candidates = in_dir;
+            // No source means crates.io, otherwise it's a path package's directory or a git URL with
+            // a shortened commit. Another registry's copies can't be told apart, so they all count.
+            let source = parts.next().and_then(|source| source.strip_prefix('(')?.strip_suffix(')'));
+            let from_source: Vec<usize> = candidates
+                .iter()
+                .copied()
+                .filter(|&i| match (source, packages[i].source.as_deref()) {
+                    (None, Some(registry)) => {
+                        registry == "registry+https://github.com/rust-lang/crates.io-index"
+                    }
+                    (Some(dir), None) => {
+                        packages[i]
+                            .manifest_path
+                            .as_deref()
+                            .and_then(|manifest| Path::new(manifest).parent())
+                            == Some(Path::new(dir))
+                    }
+                    (Some(url), Some(git)) => {
+                        git.strip_prefix("git+").is_some_and(|git| git.starts_with(url))
+                    }
+                    _ => false,
+                })
+                .collect();
+            if !from_source.is_empty() {
+                candidates = from_source;
             }
-        }
-        if candidates.is_empty() {
-            return Err(format!(
-                "cargo metadata doesn't list {name} v{version}, which `cargo tree` says {build_crate} links for {target}"
-            ));
-        }
-        for i in candidates {
-            if !is_linked[i] {
-                is_linked[i] = true;
-                linked.push(LinkedPackage {
-                    name: packages[i].name.clone(),
-                    metadata: packages[i].metadata.take(),
-                });
+            if candidates.is_empty() {
+                return Err(format!(
+                    "cargo metadata doesn't list {name} v{version}, which `cargo tree` says {build_crate} links for {target}"
+                ));
+            }
+            for i in candidates {
+                if !is_linked[i] {
+                    is_linked[i] = true;
+                    linked.push(LinkedPackage {
+                        name: packages[i].name.clone(),
+                        metadata: packages[i].metadata.take(),
+                    });
+                }
             }
         }
     }
@@ -456,7 +493,7 @@ pub fn get_linked_packages(
 }
 
 /// Runs cargo in `cwd` and returns what it printed to stdout.
-fn cargo_stdout(cwd: &Path, args: &[&str]) -> Result<String, String> {
+fn run_cargo(cwd: &Path, args: &[&str]) -> Result<String, String> {
     let output = Command::new("cargo")
         .args(args)
         .current_dir(cwd)
@@ -481,6 +518,27 @@ pub fn is_plain_name(name: &str) -> bool {
         && name
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+/// Prints what a merge into `file` added, as a count of each noun, and for which packages,
+/// or that it had nothing to add for the packages `asking`.
+pub fn print_merge_summary(
+    file: &str,
+    added: &[(usize, &str)],
+    added_for: &BTreeSet<&str>,
+    asking: &BTreeSet<&str>,
+) {
+    let added: Vec<String> = added
+        .iter()
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, noun)| format!("{count} {noun}{}", if *count == 1 { "" } else { "s" }))
+        .collect();
+    let join = |packages: &BTreeSet<&str>| packages.iter().copied().collect::<Vec<_>>().join(", ");
+    if added.is_empty() {
+        println!("{file}: nothing to add for {}", join(asking));
+    } else {
+        println!("{file}: added {} for {}", added.join(" and "), join(added_for));
+    }
 }
 
 /// Result of reading Cargo.toml metadata that's relevant to Android packaging.
@@ -589,6 +647,7 @@ struct CargoMetadata {
 struct CargoMetadataPackage {
     name: String,
     version: Option<String>,
+    source: Option<String>,
     manifest_path: Option<String>,
     default_run: Option<String>,
     targets: Vec<CargoMetadataTarget>,
@@ -687,20 +746,8 @@ fn resolve_wasm_binary_name_from_metadata(
 pub fn get_wasm_binary_name(build_crate: &str, args: &[String]) -> Result<String, String> {
     let cwd = std::env::current_dir()
         .map_err(|err| format!("Unable to determine current directory: {err}"))?;
-    let output = Command::new("cargo")
-        .args(["metadata", "--format-version", "1", "--no-deps"])
-        .current_dir(cwd)
-        .output()
-        .map_err(|err| format!("Unable to run cargo metadata: {err}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "cargo metadata failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-    let metadata_json = std::str::from_utf8(&output.stdout)
-        .map_err(|err| format!("cargo metadata returned invalid UTF-8: {err}"))?;
-    resolve_wasm_binary_name_from_metadata(metadata_json, build_crate, args)
+    let metadata_json = run_cargo(&cwd, &["metadata", "--format-version", "1", "--no-deps"])?;
+    resolve_wasm_binary_name_from_metadata(&metadata_json, build_crate, args)
 }
 
 #[cfg(test)]
@@ -911,30 +958,6 @@ pub fn get_target_from_args(args: &[String]) -> Option<String> {
         i += 1;
     }
     None
-}
-
-/// The feature flags among a build's cargo args, so other cargo commands resolve what it resolves.
-pub fn get_features_from_args(args: &[String]) -> Vec<String> {
-    let mut features = Vec::new();
-    let mut args = args.iter();
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            // Everything after `--` goes to rustc.
-            "--" => break,
-            "--all-features" | "--no-default-features" => features.push(arg.clone()),
-            "--features" | "-F" => {
-                features.extend(args.next().map(|list| format!("--features={list}")));
-            }
-            _ => {
-                let list = arg.strip_prefix("--features=").or_else(|| {
-                    arg.strip_prefix("-F")
-                        .map(|list| list.strip_prefix('=').unwrap_or(list))
-                });
-                features.extend(list.map(|list| format!("--features={list}")));
-            }
-        }
-    }
-    features
 }
 
 pub fn get_profile_from_args(args: &[String]) -> String {

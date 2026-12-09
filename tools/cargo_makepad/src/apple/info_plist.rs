@@ -1,5 +1,5 @@
 use super::AppleOs;
-use crate::utils::{get_linked_packages, is_plain_name};
+use crate::utils::{get_linked_packages, is_plain_name, print_merge_summary};
 use makepad_micro_serde::{DeJson, DeJsonErr, DeJsonState, JsonValue};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -137,9 +137,9 @@ pub(super) fn collect_requests(
     cargo_args: &[String],
 ) -> Result<Vec<InfoPlistRequest>, String> {
     let mut requests = Vec::new();
-    for package in get_linked_packages(build_crate, target_triple, cargo_args)? {
+    for package in get_linked_packages(build_crate, &[target_triple], cargo_args)? {
         let metadata_keys = PLIST_ARRAYS.map(|(metadata_key, _, _)| metadata_key);
-        let Some(values) = package.metadata_lists("ios-info-plist", metadata_keys)? else {
+        let Some(values) = package.get_metadata_lists("ios-info-plist", metadata_keys)? else {
             continue;
         };
         if values.iter().any(|list| !list.is_empty()) {
@@ -216,25 +216,11 @@ pub(super) fn merge_requests(
                 added_for.extend(packages);
             }
         }
-        if count > 0 {
-            added.push(format!("{count} {noun}{}", if count == 1 { "" } else { "s" }));
-        }
+        added.push((count, noun));
     }
 
-    if added.is_empty() {
-        let asking: BTreeSet<&str> =
-            requests.iter().map(|request| request.package.as_str()).collect();
-        println!(
-            "Info.plist: nothing to add for {}",
-            asking.into_iter().collect::<Vec<_>>().join(", ")
-        );
-    } else {
-        println!(
-            "Info.plist: added {} for {}",
-            added.join(" and "),
-            added_for.into_iter().collect::<Vec<_>>().join(", ")
-        );
-    }
+    let asking = requests.iter().map(|request| request.package.as_str()).collect();
+    print_merge_summary("Info.plist", &added, &added_for, &asking);
     read_dictionary(&path)
 }
 

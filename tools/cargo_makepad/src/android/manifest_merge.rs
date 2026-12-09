@@ -1,8 +1,9 @@
-use crate::utils::{get_linked_packages, is_plain_name};
+use super::AndroidTarget;
+use crate::utils::{get_linked_packages, is_plain_name, print_merge_summary};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// The `[package.metadata]` table a crate declares its Android manifest entries in. Its keys name
-/// roles rather than makepad classes, so other toolkits' build tools can read it too.
+/// The `[package.metadata]` table a crate declares its Android manifest entries in. Crates name the
+/// components they need by role rather than makepad class, so other toolkits' build tools can read it.
 const METADATA_TABLE: &str = "android-manifest";
 
 /// The elements whose `android:name` is a class Android instantiates.
@@ -61,16 +62,18 @@ pub struct ManifestRequest {
     toolkit_components: Vec<&'static ToolkitComponent>,
 }
 
-/// The `[package.metadata.android-manifest]` of every package the build links for `target_triple`.
+/// The `[package.metadata.android-manifest]` of every package the build links for any of
+/// `android_targets`, since one manifest serves them all.
 pub fn collect_manifest_requests(
     build_crate: &str,
-    target_triple: &str,
+    android_targets: &[AndroidTarget],
     cargo_args: &[String],
 ) -> Result<Vec<ManifestRequest>, String> {
+    let targets: Vec<&str> = android_targets.iter().map(AndroidTarget::toolchain).collect();
     let mut requests = Vec::new();
-    for package in get_linked_packages(build_crate, target_triple, cargo_args)? {
+    for package in get_linked_packages(build_crate, &targets, cargo_args)? {
         let Some([uses_permissions, roles]) = package
-            .metadata_lists(METADATA_TABLE, ["uses-permissions", "toolkit-components"])?
+            .get_metadata_lists(METADATA_TABLE, ["uses-permissions", "toolkit-components"])?
         else {
             continue;
         };
@@ -120,7 +123,9 @@ pub fn merge_manifest_requests(
     let tags = scan_tags(manifest);
     let declares = |elements: &[&str], name: &str| {
         tags.iter().any(|tag| {
-            !tag.is_end && elements.contains(&tag.name) && tag.attribute("android:name") == Some(name)
+            !tag.is_end
+                && elements.contains(&tag.name)
+                && tag.get_attribute("android:name") == Some(name)
         })
     };
 
@@ -145,14 +150,15 @@ pub fn merge_manifest_requests(
     }
 
     let asking: BTreeSet<&str> = requests.iter().map(|request| request.package.as_str()).collect();
-    let asking = asking.into_iter().collect::<Vec<_>>().join(", ");
+    let added = [(permissions.len(), "permission"), (components.len(), "component")];
     if permissions.is_empty() && components.is_empty() {
-        println!("Android manifest: nothing to add for {asking}");
+        print_merge_summary("Android manifest", &added, &BTreeSet::new(), &asking);
         return Ok(manifest.to_string());
     }
     let Some(application) = tags.iter().find(|tag| tag.name == "application" && !tag.is_end) else {
         return Err(format!(
-            "the Android manifest has no <application>, so cargo-makepad can't add the entries from {asking}"
+            "the Android manifest has no <application>, so cargo-makepad can't add the entries from {}",
+            asking.iter().copied().collect::<Vec<_>>().join(", ")
         ));
     };
 
@@ -162,7 +168,7 @@ pub fn merge_manifest_requests(
     if !components.is_empty() {
         let packages: BTreeSet<&str> =
             components.iter().flat_map(|(_, packages)| packages.iter().copied()).collect();
-        let mut lines = vec![added_by_comment(&packages)];
+        let mut lines = vec![build_added_by_comment(&packages)];
         lines.extend(components.iter().map(|(component, _)| {
             format!(
                 r#"<{} android:name="{}" android:exported="false"{} />"#,
@@ -172,7 +178,7 @@ pub fn merge_manifest_requests(
         added_for.extend(packages);
         if application.is_empty {
             // `<application ... />` has nowhere to put children, so it turns into a start and end tag.
-            let indent = indent_before(manifest, application.start).unwrap_or("");
+            let indent = get_indent_before(manifest, application.start).unwrap_or("");
             let mut element = String::from(">\n");
             for line in &lines {
                 element.push_str(&format!("{indent}    {line}\n"));
@@ -186,7 +192,7 @@ pub fn merge_manifest_requests(
                 return Err("the Android manifest's <application> is never closed".to_string());
             };
             // One level deeper than `</application>`, as deep as the line above it if that's deeper.
-            let nesting = indent_before(manifest, end.start).map_or("", |indent| {
+            let nesting = get_indent_before(manifest, end.start).map_or("", |indent| {
                 let line_start = end.start - indent.len();
                 manifest[..line_start]
                     .lines()
@@ -202,7 +208,7 @@ pub fn merge_manifest_requests(
     }
     if !permissions.is_empty() {
         let packages: BTreeSet<&str> = permissions.values().flatten().copied().collect();
-        let mut lines = vec![added_by_comment(&packages)];
+        let mut lines = vec![build_added_by_comment(&packages)];
         lines.extend(
             permissions
                 .keys()
@@ -212,19 +218,7 @@ pub fn merge_manifest_requests(
         insert_lines(&mut merged, application.start, "", &lines);
     }
 
-    let count = |n: usize, noun: &str| format!("{n} {noun}{}", if n == 1 { "" } else { "s" });
-    let mut added = Vec::new();
-    if !permissions.is_empty() {
-        added.push(count(permissions.len(), "permission"));
-    }
-    if !components.is_empty() {
-        added.push(count(components.len(), "component"));
-    }
-    println!(
-        "Android manifest: added {} for {}",
-        added.join(" and "),
-        added_for.into_iter().collect::<Vec<_>>().join(", ")
-    );
+    print_merge_summary("Android manifest", &added, &added_for, &asking);
     Ok(merged)
 }
 
@@ -235,7 +229,7 @@ pub fn check_makepad_classes(manifest: &str, shipped_classes: &[&str]) -> Result
             continue;
         }
         let Some(class) = tag
-            .attribute("android:name")
+            .get_attribute("android:name")
             .and_then(|name| name.strip_prefix("dev.makepad.android."))
         else {
             continue;
@@ -251,14 +245,14 @@ pub fn check_makepad_classes(manifest: &str, shipped_classes: &[&str]) -> Result
     Ok(())
 }
 
-fn added_by_comment(packages: &BTreeSet<&str>) -> String {
+fn build_added_by_comment(packages: &BTreeSet<&str>) -> String {
     let packages = packages.iter().copied().collect::<Vec<_>>().join(", ");
     // An XML comment can't hold `--`.
     format!("<!-- Added by cargo-makepad for {} -->", packages.replace("--", "- "))
 }
 
 /// The whitespace its line has before `pos`, or `None` if other text comes first.
-fn indent_before(text: &str, pos: usize) -> Option<&str> {
+fn get_indent_before(text: &str, pos: usize) -> Option<&str> {
     let line_start = text[..pos].rfind('\n').map_or(0, |newline| newline + 1);
     let indent = &text[line_start..pos];
     indent.chars().all(char::is_whitespace).then_some(indent)
@@ -266,7 +260,7 @@ fn indent_before(text: &str, pos: usize) -> Option<&str> {
 
 /// Inserts `lines` before `pos`, each on its own line, indented like `pos`'s line plus `nesting`.
 fn insert_lines(text: &mut String, pos: usize, nesting: &str, lines: &[String]) {
-    let (indent, mut block) = match indent_before(text, pos) {
+    let (indent, mut block) = match get_indent_before(text, pos) {
         Some(indent) => (indent.to_string(), String::new()),
         None => (String::new(), String::from("\n")),
     };
@@ -289,7 +283,7 @@ struct Tag<'a> {
 }
 
 impl<'a> Tag<'a> {
-    fn attribute(&self, name: &str) -> Option<&'a str> {
+    fn get_attribute(&self, name: &str) -> Option<&'a str> {
         self.attributes.iter().find(|(key, _)| *key == name).map(|(_, value)| *value)
     }
 }

@@ -2565,8 +2565,7 @@ pub fn build_aab(
     }
 
     // Read before the Rust build, so a bad declaration fails right away.
-    let manifest_requests =
-        collect_manifest_requests(build_crate, android_targets[0].toolchain(), args)?;
+    let manifest_requests = collect_manifest_requests(build_crate, android_targets, args)?;
     let font_manifest = rust_build(
         sdk_dir,
         host_os,
@@ -2731,8 +2730,7 @@ pub fn build(
     }
 
     // Read before the Rust build, so a bad declaration fails right away.
-    let manifest_requests =
-        collect_manifest_requests(build_crate, android_targets[0].toolchain(), args)?;
+    let manifest_requests = collect_manifest_requests(build_crate, android_targets, args)?;
     let font_manifest = rust_build(
         sdk_dir,
         host_os,
