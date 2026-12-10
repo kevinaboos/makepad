@@ -462,45 +462,7 @@ impl CheckBox {
 
         self.draw_icon.draw_walk(cx, self.icon_walk);
 
-        // DrawText would wrap a Fit label at our whole inner width (or nowhere, while we're Fit),
-        // so we give it just the room left after the mark and icon, within our width or max width.
-        let label_room = self.label_walk.width.is_fit().then(|| {
-            let turtle = cx.turtle();
-            let width = Some(turtle.width())
-                .filter(|width| !width.is_nan())
-                .or_else(|| cx.current_turtle_max_width())?;
-            let label_x = turtle.pos().x + cx.turtle_next_walk_offset().x + self.label_walk.margin.left;
-            Some(turtle.origin().x + width - turtle.padding().right - label_x - self.label_walk.margin.right)
-        }).flatten();
-        let laid_out_label = if let Some(label_room) = label_room {
-            let wrap = matches!(cx.turtle().layout().flow, Flow::Right { wrap: true, .. });
-            let max_width_in_lpxs = label_room.max(0.0) as f32 / self.draw_text.font_scale.max(0.0001);
-            let text = self.draw_text.layout(
-                cx,
-                0.0,
-                0.0,
-                Some(max_width_in_lpxs),
-                wrap,
-                self.label_align,
-                self.text.as_ref(),
-            );
-            let label_rect = self.draw_text.draw_walk_laidout(cx, self.label_walk, &text);
-            Some((text, label_rect))
-        } else {
-            self.draw_text
-                .draw_walk(cx, self.label_walk, self.label_align, self.text.as_ref());
-            None
-        };
-        self.draw_bg.end(cx);
-        // We line the mark box up with the label's first line, not the middle of a wrapped label.
-        if let Some((text, label_rect)) = laid_out_label {
-            if let Some(first_row) = text.rows.first() {
-                let first_row_height = (first_row.ascender_in_lpxs - first_row.descender_in_lpxs) * self.draw_text.font_scale;
-                let rect = self.draw_bg.area().rect(cx);
-                let mark_box_offset_y = label_rect.pos.y + first_row_height as f64 * 0.5 - (rect.pos.y + rect.size.y * 0.5);
-                self.draw_bg.set_instance_on_area(cx, live_id!(mark_box_offset_y), &[mark_box_offset_y as f32]);
-            }
-        }
+        draw_label_beside_mark(cx, &mut self.draw_bg, &mut self.draw_text, self.label_walk, self.label_align, self.text.as_ref());
         cx.add_nav_stop(self.draw_bg.area(), NavRole::TextInput, Inset::default());
         DrawStep::done()
     }
@@ -532,6 +494,56 @@ impl CheckBox {
 
     pub fn debug_dump_animator(&self, heap: &ScriptHeap) -> String {
         self.animator.debug_dump(heap)
+    }
+}
+
+/// Draws a check box's or radio button's label beside its mark, ends its `draw_bg`,
+/// and then lines the mark up with the label's first line.
+pub(crate) fn draw_label_beside_mark(
+    cx: &mut Cx2d,
+    draw_bg: &mut DrawQuad,
+    draw_text: &mut DrawText,
+    label_walk: Walk,
+    label_align: Align,
+    text: &str,
+) {
+    // DrawText would wrap a Fit label at our whole inner width (or nowhere, while we're Fit),
+    // so we give it just the room left after the mark and icon, within our width or max width.
+    let label_room = label_walk.width.is_fit().then(|| {
+        let turtle = cx.turtle();
+        let width = Some(turtle.width())
+            .filter(|width| !width.is_nan())
+            .or_else(|| cx.current_turtle_max_width())?;
+        let label_x = turtle.pos().x + cx.turtle_next_walk_offset().x + label_walk.margin.left;
+        Some(turtle.origin().x + width - turtle.padding().right - label_x - label_walk.margin.right)
+    }).flatten();
+    let laid_out_label = if let Some(label_room) = label_room {
+        let wrap = matches!(cx.turtle().layout().flow, Flow::Right { wrap: true, .. });
+        let max_width_in_lpxs = label_room.max(0.0) as f32 / draw_text.font_scale.max(0.0001);
+        let laid_out_text = draw_text.layout(
+            cx,
+            0.0,
+            0.0,
+            Some(max_width_in_lpxs),
+            wrap,
+            label_align,
+            text,
+        );
+        let label_rect = draw_text.draw_walk_laidout(cx, label_walk, &laid_out_text);
+        Some((laid_out_text, label_rect))
+    } else {
+        draw_text.draw_walk(cx, label_walk, label_align, text);
+        None
+    };
+    draw_bg.end(cx);
+    // We line the mark box up with the label's first line, not the middle of a wrapped label.
+    if let Some((laid_out_text, label_rect)) = laid_out_label {
+        if let Some(first_row) = laid_out_text.rows.first() {
+            let first_row_height = (first_row.ascender_in_lpxs - first_row.descender_in_lpxs) * draw_text.font_scale;
+            let rect = draw_bg.area().rect(cx);
+            let mark_box_offset_y = label_rect.pos.y + first_row_height as f64 * 0.5 - (rect.pos.y + rect.size.y * 0.5);
+            draw_bg.set_instance_on_area(cx, live_id!(mark_box_offset_y), &[mark_box_offset_y as f32]);
+        }
     }
 }
 

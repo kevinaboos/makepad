@@ -1,5 +1,6 @@
 use crate::{
     animator::{Animate, Animator, AnimatorAction, AnimatorImpl, Play},
+    check_box::draw_label_beside_mark,
     makepad_derive_widget::*,
     makepad_draw::*,
     widget::*,
@@ -34,6 +35,8 @@ script_mod! {
             down: instance(0.0)
             active: instance(0.0)
             disabled: instance(0.0)
+            /** the circle's offset down from our middle, which lines it up with the label's first line */
+            mark_box_offset_y: instance(0.0)
 
             size: uniform(15.0)
             border_size: uniform(theme.beveling)
@@ -63,7 +66,7 @@ script_mod! {
 
                 let sz_px = self.size
                 let radius_px = sz_px * 0.5
-                let center_px = vec2(radius_px, self.rect_size.y * 0.5)
+                let center_px = vec2(radius_px, self.rect_size.y * 0.5 + self.mark_box_offset_y)
 
                 // Draw background circle
                 sdf.circle(center_px.x, center_px.y, radius_px - self.border_size)
@@ -330,9 +333,7 @@ impl RadioButton {
     pub fn draw_radio_button(&mut self, cx: &mut Cx2d, walk: Walk) -> DrawStep {
         self.draw_bg.begin(cx, walk, self.layout);
         self.draw_icon.draw_walk(cx, self.icon_walk);
-        self.draw_text
-            .draw_walk(cx, self.label_walk, self.label_align, self.text.as_ref());
-        self.draw_bg.end(cx);
+        draw_label_beside_mark(cx, &mut self.draw_bg, &mut self.draw_text, self.label_walk, self.label_align, self.text.as_ref());
         cx.add_nav_stop(self.draw_bg.area(), NavRole::TextInput, Inset::default());
         DrawStep::done()
     }
