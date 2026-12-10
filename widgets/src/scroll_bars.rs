@@ -454,8 +454,11 @@ impl ScrollBars {
     }
 
     pub fn draw_scroll_bars(&mut self, cx: &mut Cx2d) {
-        // lets ask the turtle our actual bounds
-        let view_total = cx.turtle().used();
+        // The turtle's used size starts at its origin, so it covers the padding before the content,
+        // but not the padding after it. We add that, so we can scroll that padding into view too,
+        // just like a `Fit` view that isn't limited by its max size includes it.
+        let padding = cx.turtle().padding();
+        let view_total = cx.turtle().used() + dvec2(padding.right, padding.bottom);
         if self.bars_outside_view {
             self.pending_outside_view_total = Some(view_total);
             return;
