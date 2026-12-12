@@ -29,7 +29,7 @@ use {
                 macos::{
                     macos_app::{
                         activate_cocoa_window_on_pointer_down, init_macos_app_global,
-                        set_native_appearance, with_macos_app, MacosApp,
+                        set_native_appearance, try_with_macos_app, with_macos_app, MacosApp,
                     },
                     macos_event::MacosEvent,
                     macos_window::MacosWindow,
@@ -676,17 +676,14 @@ impl Cx {
                 event_flow
             }
         }));
+        with_macos_app(|app| app.dev_launch_dir = dev_launch);
 
         cx.borrow_mut().os.refresh_interval = fastest_display_interval();
         // `Event::Startup` waits for `applicationDidFinishLaunching:`, the first place that knows
         // whether macOS launched us for a notification action, which gets no UI until asked.
         crate::startup_trace("event_loop: entering AppKit loop");
         MacosApp::event_loop();
-        if let Some(dir) = dev_launch {
-            // The app closed its own windows rather than being killed, which is
-            // the only outcome the runner can read as a clean exit.
-            let _ = std::fs::write(dir.join("status"), "0\n");
-        }
+        dev_launch_end();
     }
 
     // `pass_root_window` now lives in os/cx_shared.rs — the Windows frame-latency
@@ -2794,4 +2791,16 @@ fn dev_launch_begin() -> Option<std::path::PathBuf> {
         std::process::exit(1);
     }
     Some(dir)
+}
+
+/// Writes `status` for the development runner that launched us, if one did, when the app quits
+/// normally rather than being killed, which is the only outcome the runner can read as a clean exit.
+///
+/// A normal quit goes through AppKit's `terminate:`, which calls `exit()` right after
+/// `applicationWillTerminate:`, so the app delegate calls this from there: the event loop never
+/// returns on that path.
+pub(crate) fn dev_launch_end() {
+    if let Some(dir) = try_with_macos_app(|app| app.dev_launch_dir.take()).flatten() {
+        let _ = std::fs::write(dir.join("status"), "0\n");
+    }
 }

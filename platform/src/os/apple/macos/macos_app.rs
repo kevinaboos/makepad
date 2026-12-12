@@ -331,6 +331,8 @@ pub struct MacosApp {
     event_callback: Option<Box<dyn FnMut(MacosEvent) -> EventFlow>>,
     pub(crate) event_flow: EventFlow,
     pub(crate) terminating_from_app_delegate: bool,
+    /// Where to tell the development runner that launched us, if one did, that we quit normally.
+    pub(crate) dev_launch_dir: Option<std::path::PathBuf>,
     /// Whether the launch AppKit just finished is a background one, until the event loop sends it on.
     pub(crate) launch_finished: Option<bool>,
     /// Our windows' key status changes in AppKit's order, for whether the app is active. Some come
@@ -423,6 +425,7 @@ impl MacosApp {
                 pin_ns_moves: 0,
                 pin_sum_dx: 0.0,
                 terminating_from_app_delegate: false,
+                dev_launch_dir: None,
                 launch_finished: None,
                 window_focus_changes: Vec::new(),
                 //current_ns_event: None,

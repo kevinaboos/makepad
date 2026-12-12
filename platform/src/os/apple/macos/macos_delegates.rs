@@ -174,6 +174,11 @@ pub fn define_app_delegate() -> *const Class {
         }
     }
 
+    extern "C" fn application_will_terminate(_: &Object, _: Sel, _: ObjcId) {
+        // AppKit calls `exit()` right after this, so the event loop never returns to report the quit.
+        super::macos::dev_launch_end();
+    }
+
     extern "C" fn application_did_finish_launching(_: &Object, _: Sel, notification: ObjcId) {
         // A launch for a notification's button, reply or dismissal is a background one. A tap on its
         // body, or anything we can't read that way, is a normal launch, so in doubt we show the UI.
@@ -214,6 +219,10 @@ pub fn define_app_delegate() -> *const Class {
         decl.add_method(
             sel!(applicationShouldTerminate:),
             application_should_terminate as extern "C" fn(&Object, Sel, ObjcId) -> isize,
+        );
+        decl.add_method(
+            sel!(applicationWillTerminate:),
+            application_will_terminate as extern "C" fn(&Object, Sel, ObjcId),
         );
         decl.add_method(
             sel!(applicationDidFinishLaunching:),
