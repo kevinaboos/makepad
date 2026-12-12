@@ -541,7 +541,7 @@ pub fn push_lift_sample(samples: &mut Vec<ScrollSample>, abs: f64, time: f64) {
     let repeats_last_move = samples
         .last()
         .is_some_and(|last| last.abs == abs && time - last.time <= FLING_VELOCITY_SPAN);
-    if NATIVE_ANDROID_TOUCH || !repeats_last_move {
+    if native_android_touch() || !repeats_last_move {
         push_sample(samples, abs, time);
     }
 }
