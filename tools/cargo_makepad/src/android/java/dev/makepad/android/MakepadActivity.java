@@ -2043,14 +2043,18 @@ public class MakepadActivity
         MakepadNative.onBackPressed();
     }
 
-    // The Makepad UI did not handle a back press: do what the system does by
-    // default (finish, or move a root task to the background on Android 12+).
+    // The Makepad UI did not handle a back press, so the system's default runs. Below Android 12
+    // that finishes a task's root, which ends the app, so we move the task back as 12+ does.
     @SuppressWarnings("deprecation")
     public void onBackUnhandled() {
         runOnUiThread(new Runnable() {
                 @Override
                 public void run() {
-                    MakepadActivity.super.onBackPressed();
+                    if (Build.VERSION.SDK_INT < 31 && isTaskRoot()) {
+                        moveTaskToBack(true);
+                    } else {
+                        MakepadActivity.super.onBackPressed();
+                    }
                 }
             });
     }
