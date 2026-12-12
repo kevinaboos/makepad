@@ -350,18 +350,13 @@ pub(super) fn lifecycle(kind: u32) {
         lifecycle::RESUME => {
             a.active.set(true);
             for win in a.live_windows() {
-                win.focus(true);
                 if win.want_frame.get() {
                     request_frame(win);
                 }
             }
         }
-        lifecycle::PAUSE => {
-            a.active.set(false);
-            for win in a.live_windows() {
-                win.focus(false);
-            }
-        }
+        // the windows keep the focus (see `Win::focus`)
+        lifecycle::PAUSE => a.active.set(false),
         // nothing draws in the background, so the Metal backend gives back what it can right away
         lifecycle::BACKGROUND => Shared::global().backgrounded.store(true, Ordering::Release),
         _ => {}
@@ -449,7 +444,7 @@ fn command(sid: u32, cmd: OsCmd, taken: u64) {
             let parent = if parent.is_none() { None } else { window_of(parent) };
             let win = Win::create(sid, id, kind, parent, geom);
             win.send_geom();
-            win.focus(a.active());
+            win.focus();
             // a cold launch has no `willEnterForeground`, and UIKit may have announced the
             // activation before the session had a window to hear it: the session's first window
             // tells it, and in a launch iOS keeps in the background, that the app is there
