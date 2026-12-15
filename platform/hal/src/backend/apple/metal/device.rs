@@ -251,6 +251,14 @@ impl Device {
                 0
             }
         };
+        // Metal compiles only two shaders at once unless asked for more (macOS 13.3, iOS 16.4), which
+        // would make a launch with a cold shader cache wait seconds for its first frame.
+        unsafe {
+            let available: bool = msg_send![device, respondsToSelector: sel!(setShouldMaximizeConcurrentCompilation:)];
+            if available {
+                let _: () = msg_send![device, setShouldMaximizeConcurrentCompilation: YES];
+            }
+        }
         let make_fallback = |kind: MTLTextureType| unsafe {
             let storage = if cfg!(target_os = "macos") && !unified_memory { MTLStorageMode::Managed } else { MTLStorageMode::Shared };
             let descriptor: ObjcId = msg_send![class!(MTLTextureDescriptor), new];
