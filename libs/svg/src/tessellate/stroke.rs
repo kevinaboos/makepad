@@ -386,41 +386,70 @@ impl Tessellator {
             let pt = (p1.x + p1.dmx * inner_w, p1.y + p1.dmy * inner_w);
             (pt, pt)
         };
-        let mut push_pair = |inner: (f32, f32), outer: (f32, f32)| {
-            if left_inner {
-                verts.push(VVertex::new(inner.0, inner.1, inner_u, 1.0));
-                verts.push(VVertex::new(outer.0, outer.1, outer_u, 1.0));
-            } else {
-                verts.push(VVertex::new(outer.0, outer.1, outer_u, 1.0));
-                verts.push(VVertex::new(inner.0, inner.1, inner_u, 1.0));
-            }
+        let pair_verts = |inner: (f32, f32), outer: (f32, f32)| {
+            let inner = VVertex::new(inner.0, inner.1, inner_u, 1.0);
+            let outer = VVertex::new(outer.0, outer.1, outer_u, 1.0);
+            if left_inner { [inner, outer] } else { [outer, inner] }
         };
         if (p1.flags & PT_BEVEL) == 0 {
             let outer = (p1.x + p1.dmx * outer_w, p1.y + p1.dmy * outer_w);
-            push_pair(inner0, outer);
-            push_pair(inner1, outer);
+            verts.extend(pair_verts(inner0, outer));
+            verts.extend(pair_verts(inner1, outer));
         } else {
             let outer0 = (p1.x + dlx0 * outer_w, p1.y + dly0 * outer_w);
             let outer1 = (p1.x + dlx1 * outer_w, p1.y + dly1 * outer_w);
-            push_pair(inner0, outer0);
+            verts.extend(pair_verts(inner0, outer0));
             if matches!(line_join, LineJoin::Round) {
-                let radius = outer_w.abs();
-                let a0 = (dly0 * outer_w).atan2(dlx0 * outer_w);
-                let mut sweep = (dly1 * outer_w).atan2(dlx1 * outer_w) - a0;
-                if sweep > std::f32::consts::PI {
-                    sweep -= std::f32::consts::TAU;
-                } else if sweep < -std::f32::consts::PI {
-                    sweep += std::f32::consts::TAU;
+                // The outer side is a circular sector, drawn on a fan that circumscribes it,
+                // with the same disk coordinates as round caps (`v = 1 + cap_axis`), so the
+                // shader cuts the exact arc at any scale. It runs between the two segments'
+                // outer normals, around the corner's outward bisector `t`.
+                let w = outer_w.abs();
+                let side = outer_w.signum();
+                let (ox0, oy0) = (dlx0 * side, dly0 * side);
+                let (ox1, oy1) = (dlx1 * side, dly1 * side);
+                let (mut tx, mut ty) = (p0.dx - p1.dx, p0.dy - p1.dy);
+                let tl = tx.hypot(ty);
+                if tl > 1e-6 {
+                    tx /= tl;
+                    ty /= tl;
+                } else {
+                    (tx, ty) = (ox0, oy0);
                 }
-                let step = 2.0 * (radius / (radius + 0.25)).clamp(-1.0, 1.0).acos();
-                let segments = if step > 1e-4 { ((sweep.abs() / step).ceil() as usize).clamp(1, 64) } else { 1 };
-                let inner_mid = if inner0 == inner1 { inner0 } else { (p1.x, p1.y) };
-                for k in 1..segments {
-                    let angle = a0 + sweep * k as f32 / segments as f32;
-                    push_pair(inner_mid, (p1.x + angle.cos() * radius, p1.y + angle.sin() * radius));
+                // A point at (x, y) * w from the corner: u runs across `t` and v along it.
+                let disk = |x: f32, y: f32| {
+                    VVertex::new(p1.x + x * w, p1.y + y * w, 0.5 + (x * ty - y * tx) * 0.5, 1.0 + x * tx + y * ty)
+                };
+                // The tangents at the sector's ends meet the tangent at `t` here.
+                let s0 = 1.0 / (1.0 + ox0 * tx + oy0 * ty);
+                let s1 = 1.0 / (1.0 + ox1 * tx + oy1 * ty);
+                let vc = verts.len() as u32;
+                verts.extend([
+                    disk(0.0, 0.0),
+                    disk(ox0, oy0),
+                    disk((ox0 + tx) * s0, (oy0 + ty) * s0),
+                    disk((ox1 + tx) * s1, (oy1 + ty) * s1),
+                    disk(ox1, oy1),
+                ]);
+                let vo = verts.len() as u32;
+                verts.extend(pair_verts(inner1, outer1));
+                if vi >= base + 2 {
+                    indices.extend_from_slice(&[vi - 2, vi - 1, vi, vi - 1, vi + 1, vi]);
                 }
+                indices.extend_from_slice(&[vc, vc + 1, vc + 2, vc, vc + 2, vc + 3, vc, vc + 3, vc + 4]);
+                if inner_pivot.is_some() {
+                    // A collapsed fold's pivot can sit anywhere on the inner side, so triangles
+                    // fanned from the corner could turn into slivers; bridge the pairs instead.
+                    indices.extend_from_slice(&[vi, vi + 1, vo, vi + 1, vo + 1, vo]);
+                } else {
+                    // The rest of the corner, fanned from its center so it doesn't overlap the sector.
+                    let (in0, out0, in1, out1) =
+                        if left_inner { (vi, vi + 1, vo, vo + 1) } else { (vi + 1, vi, vo + 1, vo) };
+                    indices.extend_from_slice(&[vc, in0, out0, vc, in1, in0, vc, out1, in1]);
+                }
+                return;
             }
-            push_pair(inner1, outer1);
+            verts.extend(pair_verts(inner1, outer1));
         }
         let end = verts.len() as u32;
         let mut pair = if vi >= base + 2 { vi - 2 } else { vi };
