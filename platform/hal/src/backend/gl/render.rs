@@ -4,6 +4,7 @@
 //! per frame or readback, polled between jobs; results go to the mailbox the HAL drains.
 
 use super::egl::{lock_context_lifecycle, Context};
+use super::ring::{self, Ring};
 use super::surface::EglSurfaceSource;
 use super::sys::{self, GLenum, GLsync, GLuint};
 use super::{GlKey, PipeState, TexObj};
@@ -201,11 +202,22 @@ pub(super) enum Then {
 }
 
 pub(super) struct GlTex {
+    /// what frames sample and uploads write: a ring's current copy
     pub name: GLuint,
     pub target: GLenum,
     pub desc: TextureObj,
     /// false for a texture the app adopted from its own GL context (the app deletes it)
     pub owned: bool,
+    /// the copies of an `usage::APPEND_ONLY` texture on Android (`texture_copies`)
+    pub ring: Option<Box<Ring>>,
+}
+
+impl GlTex {
+    /// `name`, for a draw that samples it: a ring's next upload then goes to another copy.
+    pub fn sampled(&self) -> GLuint {
+        if let Some(ring) = &self.ring { ring.mark_drawn() }
+        self.name
+    }
 }
 
 pub(super) struct GlBuf {
@@ -557,26 +569,36 @@ impl Renderer {
         let gl = &self.ctx.gl;
         let (ifmt, _, _) = gl_format(desc.format);
         let target = texture_target(&desc);
-        let mut name = 0;
+        let mut names = [0; ring::COPIES];
+        let mut copies = texture_copies(&desc);
         unsafe {
-            (gl.glGenTextures)(1, &mut name);
-            (gl.glBindTexture)(target, name);
-            if target == sys::TEXTURE_2D_ARRAY {
-                (gl.glTexStorage3D)(target, desc.mips as i32, ifmt, desc.w as i32, desc.h as i32, desc.depth as i32);
-            } else {
-                (gl.glTexStorage2D)(target, desc.mips as i32, ifmt, desc.w as i32, desc.h as i32);
-            }
-            if swizzled {
-                (gl.glTexParameteri)(target, sys::TEXTURE_SWIZZLE_R, sys::BLUE as i32);
-                (gl.glTexParameteri)(target, sys::TEXTURE_SWIZZLE_B, sys::RED as i32);
+            (gl.glGenTextures)(copies as i32, names.as_mut_ptr());
+            for &name in &names[..copies] {
+                (gl.glBindTexture)(target, name);
+                if target == sys::TEXTURE_2D_ARRAY {
+                    (gl.glTexStorage3D)(target, desc.mips as i32, ifmt, desc.w as i32, desc.h as i32, desc.depth as i32);
+                } else {
+                    (gl.glTexStorage2D)(target, desc.mips as i32, ifmt, desc.w as i32, desc.h as i32);
+                }
+                if swizzled {
+                    (gl.glTexParameteri)(target, sys::TEXTURE_SWIZZLE_R, sys::BLUE as i32);
+                    (gl.glTexParameteri)(target, sys::TEXTURE_SWIZZLE_B, sys::RED as i32);
+                }
             }
             (gl.glBindTexture)(target, 0);
             let error = (gl.glGetError)();
             if error != sys::NO_ERROR {
                 eprintln!("[hal-gl] texture {}x{}x{} format {} mips {}: GL error {error:#x}", desc.w, desc.h, desc.depth, format::name(desc.format), desc.mips);
+                // a ring without room for its copies makes do with one
+                if error == sys::OUT_OF_MEMORY && copies > 1 {
+                    (gl.glDeleteTextures)(copies as i32 - 1, names[1..].as_ptr());
+                    copies = 1;
+                }
             }
         }
-        if let Some(old) = slot_for_insert(&mut self.textures, key).replace(GlTex { name, target, desc, owned: true }) { self.free_texture(old, key); }
+        let ring = (copies > 1).then(|| Box::new(Ring::new(&names[..copies], format::level_bytes(desc.format, desc.w, desc.h))));
+        let tex = GlTex { name: names[0], target, desc, owned: true, ring };
+        if let Some(old) = slot_for_insert(&mut self.textures, key).replace(tex) { self.free_texture(old, key); }
     }
 
     fn free_texture(&mut self, t: GlTex, key: GlKey) {
@@ -586,7 +608,10 @@ impl Renderer {
             if used { unsafe { (gl.glDeleteFramebuffers)(1, fbo) } }
             !used
         });
-        if t.owned { unsafe { (gl.glDeleteTextures)(1, &t.name) } }
+        if t.owned {
+            let names: Vec<GLuint> = t.ring.as_ref().map_or_else(|| vec![t.name], |r| r.names().collect());
+            unsafe { (gl.glDeleteTextures)(names.len() as i32, names.as_ptr()) }
+        }
     }
 
     /// A 2D texture of the app's GL context (same share group) under `key`. It is sampled as the
@@ -599,7 +624,7 @@ impl Renderer {
             (gl.glTexParameteri)(sys::TEXTURE_2D, sys::TEXTURE_MAX_LEVEL, 0);
             (gl.glBindTexture)(sys::TEXTURE_2D, 0);
         }
-        if let Some(old) = slot_for_insert(&mut self.textures, key).replace(GlTex { name, target: sys::TEXTURE_2D, desc, owned }) { self.free_texture(old, key); }
+        if let Some(old) = slot_for_insert(&mut self.textures, key).replace(GlTex { name, target: sys::TEXTURE_2D, desc, owned, ring: None }) { self.free_texture(old, key); }
     }
 
     /// The following GL commands wait on the GPU for the app context's fence, then it is deleted.
@@ -618,7 +643,7 @@ impl Renderer {
 
     /// `data`: tightly packed rows of `rect` (HAL layout); already validated by the HAL side.
     pub fn upload(&mut self, key: GlKey, mip: u32, rect: [u32; 4], layer: u32, data: Vec<u8>, swap_rb: bool) {
-        let Some(t) = self.textures.get(key as usize).and_then(Option::as_ref) else { return };
+        let Some(t) = self.textures.get_mut(key as usize).and_then(Option::as_mut) else { return };
         let gl = &self.ctx.gl;
         let (_, fmt, ty) = gl_format(t.desc.format);
         let data = match t.desc.format {
@@ -630,6 +655,16 @@ impl Renderer {
             }).collect(),
             _ => data,
         };
+        if let Some(ring) = &mut t.ring {
+            // a ring is 2D with one level (`texture_copies`)
+            let target = t.target;
+            t.name = ring.upload(rect, data, |name, [x, y, w, h], bytes| unsafe {
+                (gl.glBindTexture)(target, name);
+                (gl.glTexSubImage2D)(target, 0, x as i32, y as i32, w as i32, h as i32, fmt, ty, bytes.as_ptr() as _);
+            });
+            unsafe { (gl.glBindTexture)(target, 0) };
+            return;
+        }
         let [x, y, w, h] = rect.map(|v| v as i32);
         unsafe {
             (gl.glBindTexture)(t.target, t.name);
@@ -735,6 +770,13 @@ impl Renderer {
     }
 
     pub fn copy_texture_region(&mut self, src: GlKey, dst: GlKey, p: TextureCopyParams) {
+        // a copy into a ring only reaches its current copy, which is all the texture keeps from then on
+        if let Some(t) = self.textures.get_mut(dst as usize).and_then(Option::as_mut) {
+            if let Some(ring) = t.ring.take() {
+                let others: Vec<GLuint> = ring.names().filter(|n| *n != t.name).collect();
+                unsafe { (self.ctx.gl.glDeleteTextures)(others.len() as i32, others.as_ptr()) }
+            }
+        }
         let (Some(st), Some(dt)) = (self.textures.get(src as usize).and_then(Option::as_ref),
             self.textures.get(dst as usize).and_then(Option::as_ref)) else { return };
         let gl = &self.ctx.gl;
@@ -1028,6 +1070,14 @@ pub(super) fn texture_target(t: &TextureObj) -> GLenum {
     if t.is_cube() { sys::TEXTURE_CUBE_MAP }
     else if t.depth > 1 || t.usage & usage::ARRAY != 0 { sys::TEXTURE_2D_ARRAY }
     else { sys::TEXTURE_2D }
+}
+
+/// How many GL textures hold `t`: on Android an [`usage::APPEND_ONLY`] texture that uploads
+/// alone write (2D, one level, uncompressed, never a target) keeps a ring of them (`ring.rs`).
+pub(super) fn texture_copies(t: &TextureObj) -> usize {
+    let ring = cfg!(target_os = "android") && t.usage & usage::APPEND_ONLY != 0 && t.usage & (usage::RENDER_TARGET | usage::STORAGE) == 0
+        && t.mips == 1 && texture_target(t) == sys::TEXTURE_2D && !format::is_block(t.format);
+    if ring { ring::COPIES } else { 1 }
 }
 
 /// The GL target a sampled shape needs (pipeline texture shapes: 0 2D, 1 cube, 2 array,
