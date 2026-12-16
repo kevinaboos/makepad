@@ -767,6 +767,11 @@ pub mod usage {
     pub const STORAGE: u16 = 32;
     /// Spatial z slices of a sampled 3D image. Mutually exclusive with ARRAY.
     pub const VOLUME: u16 = 64;
+    /// A hint for a texture that only uploads write, often while frames sample it, each one
+    /// adding texels the frames don't sample yet (the font service's glyph curves). GLES on
+    /// Android keeps three copies of it and writes one no frame in flight samples, since its
+    /// drivers would copy the whole texture first; the other backends ignore it.
+    pub const APPEND_ONLY: u16 = 128;
 }
 
 /// What each entry of [`Draw::uniforms`] holds.

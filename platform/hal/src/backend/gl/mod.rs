@@ -22,6 +22,7 @@ pub(crate) mod egl;
 mod frame;
 mod program;
 mod render;
+mod ring;
 pub mod surface;
 mod sys;
 mod timer;
@@ -285,7 +286,7 @@ impl GlBackend {
         if desc.usage & usage::RENDER_TARGET != 0 && format::is_block(desc.format) {
             return Err("compressed textures cannot be render targets".into());
         }
-        desc.bytes = exec::texture_bytes(desc.format, desc.w, desc.h, desc.depth, desc.mips);
+        desc.bytes = exec::texture_bytes(desc.format, desc.w, desc.h, desc.depth, desc.mips) * render::texture_copies(&desc) as u64;
         desc.imported = false;
         let swizzled = desc.format == format::BGRA8 && desc.usage & usage::RENDER_TARGET == 0;
         let key = self.tex_keys.alloc();
