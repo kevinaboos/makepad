@@ -22,6 +22,7 @@ extern "C" {
     fn read(fd: c_int, buf: *mut c_void, n: usize) -> isize;
     fn close(fd: c_int) -> c_int;
     fn fflush(stream: *mut c_void) -> c_int;
+    fn android_set_abort_message(message: *const c_char);
 }
 
 const TAG: &std::ffi::CStr = c"makepad";
@@ -29,6 +30,26 @@ const TAG: &std::ffi::CStr = c"makepad";
 fn log(text: &str) {
     if let Ok(t) = CString::new(text.replace('\0', " ")) {
         unsafe { __android_log_write(4, TAG.as_ptr(), t.as_ptr()) };
+    }
+}
+
+thread_local! {
+    /// This thread's latest panic, kept so an abort can put it in the crash report.
+    static PANIC: std::cell::RefCell<Option<CString>> = const { std::cell::RefCell::new(None) };
+}
+
+/// A dead app thread would leave the app looking frozen, so we abort when it panics.
+struct AbortOnPanic;
+
+impl Drop for AbortOnPanic {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            // Crash reports show the tombstone's abort message, so we hand it the panic.
+            if let Some(panic) = PANIC.try_with(|panic| panic.take()).ok().flatten() {
+                unsafe { android_set_abort_message(panic.as_ptr()) };
+            }
+            std::process::abort();
+        }
     }
 }
 
@@ -97,6 +118,8 @@ pub unsafe fn on_load(vm: *mut c_void, app: fn(), activity_ready: unsafe fn(jobj
     std::panic::set_hook(Box::new(|info| {
         log(&format!("panic: {info}"));
         log(&format!("{}", std::backtrace::Backtrace::force_capture()));
+        let panic = CString::new(info.to_string().replace('\0', " ")).ok();
+        let _ = PANIC.try_with(|last| last.replace(panic));
     }));
     let class = ((**env).FindClass.unwrap())(env, c"dev/makepad/android/MakepadNative".as_ptr());
     if class.is_null() {
@@ -131,6 +154,7 @@ pub unsafe fn on_load(vm: *mut c_void, app: fn(), activity_ready: unsafe fn(jobj
                     None => wait_for_activity(),
                 }
             }
+            let _abort_on_panic = AbortOnPanic;
             app();
         });
         match run.map(|thread| thread.join()) {
