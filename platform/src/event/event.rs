@@ -39,7 +39,8 @@ pub enum Event {
     /// * On desktop, a process the OS started to deliver something in the background gets this
     ///   only once the app calls [`Cx::request_ui`], so on every platform it means a UI exists.
     /// * The process's command-line arguments still include what the OS added, like COM's
-    ///   `-Embedding` on Windows, so argument parsing has to tolerate them.
+    ///   `-Embedding` on Windows or `--background-launch` from a D-Bus service file on Linux,
+    ///   so argument parsing has to tolerate them.
     /// * Actions posted with [`Cx::post_action`] before this event are dropped, on every platform.
     ///
     /// | Platform | Lifecycle Function/Callback |

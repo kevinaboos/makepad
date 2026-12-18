@@ -1,6 +1,7 @@
 use {
     self::super::{
-        super::select_timer::SelectTimers, super::windowing_backend::PIXELS_PER_WHEEL_DETENT,
+        super::select_timer::SelectTimers,
+        super::windowing_backend::{exit_without_display, PIXELS_PER_WHEEL_DETENT},
         x11_sys, xlib_event::XlibEvent, xlib_window::*,
     },
     crate::{cursor::MouseCursor, event::*, makepad_math::Vec2d, os::cx_native::EventFlow},
@@ -545,6 +546,9 @@ impl XlibApp {
             // report. See `x11_error_handler`.
             x11_sys::XSetErrorHandler(Some(x11_error_handler));
             let display = x11_sys::XOpenDisplay(ptr::null());
+            if display.is_null() {
+                exit_without_display("can't open the X11 display");
+            }
             let display_fd = x11_sys::XConnectionNumber(display);
             x11_sys::setlocale(x11_sys::LC_CTYPE, b"\0".as_ptr() as *const c_char);
             x11_sys::XSetLocaleModifiers(b"\0".as_ptr() as *const c_char);

@@ -5,6 +5,7 @@ use {
         linux_video_player::{prepare_desktop_linux_video, LinuxPrepareResult, LinuxVideoPlayer},
         opengl_cx::OpenglCx,
         v4l2_camera_player::V4l2CameraPlayer,
+        windowing_backend::is_background_launch,
         x11::x11_sys,
         x11::xlib_app::*,
         x11::xlib_event::*,
@@ -12,6 +13,7 @@ use {
     },
     self::super::opengl_x11::OpenglWindow,
     crate::{
+        background_launch,
         cx::{Cx, LinuxWindowParams, OsType},
         cx_api::CxOsOp,
         draw_pass::CxDrawPassParent,
@@ -89,8 +91,11 @@ impl X11Cx {
             return cx.borrow_mut().stdin_event_loop();
         }
 
-        cx.borrow_mut().call_event_handler(&Event::Startup);
-        cx.borrow_mut().redraw_all();
+        // A background launch has no window until the app asks for one, and the event loop
+        // keeps running without one.
+        if background_launch::begin(is_background_launch()) {
+            cx.borrow_mut().start_ui();
+        }
         get_xlib_app_global().event_loop();
     }
 
@@ -183,9 +188,19 @@ impl X11Cx {
                 cx.call_event_handler(&Event::PopupDismissed(event));
             }
             XlibEvent::Paint => {
+                let was_waiting_for_ui = background_launch::is_waiting_for_ui();
+                self.cx.borrow_mut().handle_ui_tick("linux-x11");
+                // A background launch's UI just started: create its windows before the first
+                // draw, as at a normal start.
+                if was_waiting_for_ui && !background_launch::is_waiting_for_ui() {
+                    if let EventFlow::Exit = self.handle_platform_ops(opengl_windows, xlib_app) {
+                        let mut cx = self.cx.borrow_mut();
+                        cx.call_event_handler(&Event::Shutdown);
+                        return EventFlow::Exit;
+                    }
+                }
                 {
                     let mut cx = self.cx.borrow_mut();
-                    cx.handle_ui_tick("linux-x11");
                     let time_now = xlib_app.time_now();
                     if cx.new_next_frames.len() != 0 {
                         cx.call_next_frame_event(time_now);

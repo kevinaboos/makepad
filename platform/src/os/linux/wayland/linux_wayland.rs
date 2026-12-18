@@ -19,12 +19,15 @@ use crate::os::linux::linux_video_player::{
     prepare_desktop_linux_video, LinuxPrepareResult, LinuxVideoPlayer,
 };
 use crate::os::linux::v4l2_camera_player::V4l2CameraPlayer;
-use crate::os::linux::windowing_backend::UI_TICK_INTERVAL;
+use crate::os::linux::windowing_backend::{
+    exit_without_display, is_background_launch, UI_TICK_INTERVAL,
+};
 use crate::wayland::wayland_app::WaylandApp;
 use crate::wayland::xkb_sys;
 use crate::x11::xlib_event::XlibEvent;
 use crate::WindowId;
 use crate::{
+    background_launch,
     cx::{LinuxWindowParams, OsType},
     egl_sys,
     event::{
@@ -123,7 +126,9 @@ impl WaylandCx {
             frame_pacing: std::env::var_os("MAKEPAD_NO_VSYNC").is_none(),
             decoration_preference_override: decoration_preference_override(),
         }));
-        let conn = Connection::connect_to_env().unwrap();
+        let conn = Connection::connect_to_env().unwrap_or_else(|error| {
+            exit_without_display(&format!("can't connect to the Wayland compositor ({error})"))
+        });
         let display = conn.display();
 
         let display_ptr = conn.backend().display_ptr();
@@ -214,8 +219,11 @@ impl WaylandCx {
             }),
         );
 
-        cx.borrow_mut().call_event_handler(&Event::Startup);
-        cx.borrow_mut().redraw_all();
+        // A background launch has no window until the app asks for one, and the event loop
+        // keeps running without one.
+        if background_launch::begin(is_background_launch()) {
+            cx.borrow_mut().start_ui();
+        }
 
         app.event_loop();
         // WSI must release its surfaces while their wl_surface and display are alive.

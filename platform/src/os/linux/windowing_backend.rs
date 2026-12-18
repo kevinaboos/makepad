@@ -7,6 +7,7 @@ use super::linux_video_player::{
 };
 
 use crate::{
+    background_launch::{self, BackgroundLaunchStep},
     cx::Cx, event::Event, makepad_live_id::LiveId, opengl_cx::OpenglCx, thread::SignalToUI,
     CxOsApi, OpenUrlInPlace,
 };
@@ -34,6 +35,31 @@ use super::gpu_preference::{gpu_preference, GpuPreference};
 
 fn is_stdin_loop_mode() -> bool {
     crate::app_main::should_run_stdin_loop_from_env()
+}
+
+/// Whether to wait without a window until the app asks for one, like a COM launch on Windows.
+/// An app's D-Bus service file adds the argument, so D-Bus activation starts it this way.
+pub(crate) fn is_background_launch() -> bool {
+    std::env::args_os().skip(1).any(|arg| arg == "--background-launch")
+}
+
+/// Ends a process that can't connect to a display server, saying what it needs, rather than
+/// crashing on the failed connection.
+pub(crate) fn exit_without_display(problem: &str) -> ! {
+    use std::io::Write as _;
+    let mut message = format!(
+        "makepad: {problem}. The app needs WAYLAND_DISPLAY or DISPLAY to name a display server \
+         it can connect to."
+    );
+    if is_background_launch() {
+        message.push_str(
+            " A D-Bus-activated app gets them from the bus's activation environment \
+             (see dbus-update-activation-environment).",
+        );
+    }
+    // Not `error!`: the logger writes from its own thread, which this exit could cut short.
+    let _ = writeln!(std::io::stderr(), "{message}");
+    std::process::exit(1);
 }
 
 fn forced_windowing_protocol_from_args() -> Option<WindowingProtocol> {
@@ -290,6 +316,12 @@ impl Cx {
         let ui_signal = SignalToUI::check_and_clear_ui_signal();
         if internal_signal || ui_signal {
             self.handle_termination_signal();
+            // The ops drain after this creates the new UI's windows, or turns the quit into an exit.
+            match background_launch::take_step() {
+                Some(BackgroundLaunchStep::StartUi) => self.start_ui(),
+                Some(BackgroundLaunchStep::Quit) => self.quit(),
+                None => {}
+            }
             self.flush_app_active_change();
             self.handle_media_signals();
             self.handle_script_signals();

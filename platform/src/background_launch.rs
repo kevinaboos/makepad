@@ -37,7 +37,7 @@ impl Cx {
     }
 
     /// Sends `Event::Startup` and draws, for a normal start and for a background launch's UI.
-    #[allow(dead_code)] // macos and windows only
+    #[allow(dead_code)] // macos, windows, and linux with x11 or wayland only
     pub(crate) fn start_ui(&mut self) {
         self.call_event_handler(&Event::Startup);
         self.redraw_all();
@@ -45,7 +45,7 @@ impl Cx {
 }
 
 /// Records the backend's launch decision and says whether to start the UI now.
-#[allow(dead_code)] // macos and windows only
+#[allow(dead_code)] // macos, windows, and linux with x11 or wayland only
 pub(crate) fn begin(is_background: bool) -> bool {
     if !is_background || IS_UI_REQUESTED.load(SeqCst) {
         LAUNCH_STATE.store(NORMAL, SeqCst);
@@ -69,7 +69,7 @@ pub(crate) fn is_waiting_for_ui() -> bool {
 }
 
 /// What a waiting background launch does next; a UI request wins over a quit.
-#[allow(dead_code)] // macos and windows only
+#[allow(dead_code)] // macos, windows, and linux with x11 or wayland only
 pub(crate) fn take_step() -> Option<BackgroundLaunchStep> {
     if !is_waiting_for_ui() {
         return None;
