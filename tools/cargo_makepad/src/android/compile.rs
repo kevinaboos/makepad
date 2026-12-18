@@ -1119,7 +1119,7 @@ fn build_r_class(
 
 /// The classes in `src/android/java/dev/makepad/android`, each in its own `.java` file, which
 /// every APK and AAB ships.
-const MAKEPAD_JAVA_CLASSES: [&str; 19] = [
+const MAKEPAD_JAVA_CLASSES: [&str; 22] = [
     "MakepadNative",
     "MakepadActivity",
     "MakepadInputConnection",
@@ -1135,9 +1135,12 @@ const MAKEPAD_JAVA_CLASSES: [&str; 19] = [
     "H264Encoder",
     "MakepadFileProvider",
     "MakepadReceiver",
+    "MakepadExportedReceiver",
+    "MakepadCloudMessagingReceiver",
     "MakepadIntentActivity",
     "MakepadKeepAliveService",
     "MakepadJobService",
+    "MakepadBindService",
     "MakepadBackground",
 ];
 

@@ -500,10 +500,28 @@ Manifest entries from dependencies:\n\
   cargo-makepad adds it to the manifest (built-in or custom template):\n\
     [package.metadata.android-manifest]\n\
     uses-permissions = [\"android.permission.POST_NOTIFICATIONS\"]\n\
-    toolkit-components = [\"intent-receiver\", \"job-service\"]\n\
-  The toolkit-components roles are intent-receiver, intent-activity,\n\
-  keep-alive-service and job-service, each one of makepad's unexported\n\
-  components. Entries the manifest already declares are kept as they are.\n\
+    toolkit-components = [\"exported-intent-receiver\", \"bind-service\", \"keep-alive-service\"]\n\
+    exported-receiver-actions = [\"org.example.MESSAGE\"]\n\
+    bind-service-actions = [\"org.example.BIND\"]\n\
+    query-intent-actions = [\"org.example.REGISTER\"]\n\
+    query-packages = [\"org.example.app\"]\n\
+  The toolkit-components roles are makepad's components. intent-receiver,\n\
+  intent-activity, keep-alive-service and job-service are unexported, so only\n\
+  the app itself reaches them. exported-intent-receiver is a receiver other\n\
+  apps can send the exported-receiver-actions to, and cloud-messaging-receiver\n\
+  one that only Google Play services can send Firebase Cloud Messaging\n\
+  intents to. bind-service is a service other apps can bind with the\n\
+  bind-service-actions, which raises the app to their priority while they're\n\
+  bound. As with UnifiedPush's own connector service, no permission protects\n\
+  it, so any app can also start it, and starting it with\n\
+  startForegroundService() crashes the app. Each intent filter lists the\n\
+  actions of every crate; asking for a role without actions, or listing\n\
+  actions without asking for their role, is an error. The receivers pass\n\
+  intents to the Rust handlers registered with makepad-android-state, and keep\n\
+  the app running for their work through keep-alive-service, so ask for it\n\
+  too. query-intent-actions and query-packages go into a new <queries>, which\n\
+  makes the apps with those actions or packages visible to the app. Entries\n\
+  the manifest already declares are kept as they are.\n\
 \n\
 build-aab signing options (defaults: bundled debug.keystore — Play Store will reject):\n\
   --keystore=<path>                       JKS/PKCS12 keystore file (alias auto-discovered\n\

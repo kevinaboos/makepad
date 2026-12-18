@@ -26,6 +26,9 @@ final class MakepadBackground {
     // A foreground broadcast gets 10 s, and before Android 14 that clock starts before our process does.
     private static final long BROADCAST_LIMIT_MS = 10_000;
     private static final long HOLD_LIMIT_MS = 8_000;
+    // A background broadcast (no FLAG_RECEIVER_FOREGROUND), like a UnifiedPush message or a normal
+    // priority FCM message, gets "30 seconds or even a bit more" after goAsync(), and an ANR at 60 s.
+    private static final long BACKGROUND_HOLD_LIMIT_MS = 25_000;
 
     /** A broadcast whose keep-alive Rust still holds. */
     private static final class Work {
@@ -80,6 +83,8 @@ final class MakepadBackground {
         // A process started for this broadcast has been on its clock since it started.
         long processStart = Process.getStartUptimeMillis();
         long clockStart = receivedAt - processStart < BROADCAST_LIMIT_MS ? processStart : receivedAt;
+        boolean isForeground = (intent.getFlags() & Intent.FLAG_RECEIVER_FOREGROUND) != 0;
+        long holdLimit = isForeground ? HOLD_LIMIT_MS : BACKGROUND_HOLD_LIMIT_MS;
         MAIN_HANDLER.postAtTime(() -> {
             // The broadcast's time is nearly up, so we let it go; a work with nothing else holding the process expires.
             if (WORKS.get(work.id) != work) {
@@ -90,7 +95,7 @@ final class MakepadBackground {
             if (work.coveredBy == null && !work.isStartRequested) {
                 expire(work);
             }
-        }, clockStart + HOLD_LIMIT_MS);
+        }, clockStart + holdLimit);
         try {
             ComponentName started = appContext.startService(new Intent(appContext, MakepadKeepAliveService.class));
             work.isStartRequested = started != null;
