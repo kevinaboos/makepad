@@ -26,61 +26,121 @@ struct CargoPackage {
     id: String,
     manifest_path: String,
     metadata: JsonValue,
+    targets: Vec<CargoTarget>,
+}
+
+#[derive(DeJson)]
+struct CargoTarget {
+    name: String,
+    kind: Vec<String>,
+}
+
+/// The selected package's manifest, `[package.metadata]` and binary targets, as Cargo reads them.
+pub(super) struct PackageMetadata {
+    pub(super) name: String,
+    pub(super) manifest: PathBuf,
+    pub(super) crate_dir: PathBuf,
+    pub(super) metadata: JsonValue,
+    pub(super) bins: Vec<String>,
+}
+
+impl PackageMetadata {
+    /// Reads the package `build_crate` names in the workspace at `cwd`.
+    pub(super) fn read(cwd: &Path, build_crate: &str) -> Result<Self, String> {
+        // Let Cargo parse the manifest and resolve the selected workspace member.
+        // A file URL from `cargo pkgid` is not a filesystem path (e.g. `%20`).
+        let output = Command::new("cargo")
+            .args(["metadata", "--no-deps", "--format-version", "1"])
+            .current_dir(cwd)
+            .output()
+            .map_err(|e| format!("Cannot read Cargo metadata for {}: {e}", cwd.join("Cargo.toml").display()))?;
+        if !output.status.success() {
+            return Err(format!("Cannot read Cargo metadata for {}: {}",
+                cwd.join("Cargo.toml").display(), String::from_utf8_lossy(&output.stderr)));
+        }
+        let json = std::str::from_utf8(&output.stdout)
+            .map_err(|e| format!("Cargo metadata is not UTF-8: {e}"))?;
+        let metadata = CargoMetadata::deserialize_json_lenient(json)
+            .map_err(|e| format!("Cannot parse Cargo metadata: {e:?}"))?;
+        let package = metadata.packages.into_iter().find(|package| {
+            package.name == build_crate || package.id == build_crate
+                || format!("{}@{}", package.name, package.version) == build_crate
+        }).ok_or_else(|| format!("Cargo metadata does not contain package {build_crate}"))?;
+        let manifest = PathBuf::from(&package.manifest_path);
+        let crate_dir = manifest.parent()
+            .ok_or_else(|| format!("Cargo returned an invalid manifest path: {}", manifest.display()))?
+            .to_path_buf();
+        let bins = package.targets.into_iter()
+            .filter(|target| target.kind.iter().any(|kind| kind == "bin"))
+            .map(|target| target.name)
+            .collect();
+        Ok(Self { name: package.name, manifest, crate_dir, metadata: package.metadata, bins })
+    }
+
+    /// `[package.metadata.makepad.<ios|tvos>]`, if the package has it.
+    pub(super) fn platform_table(&self, os: AppleOs) -> Option<&JsonValue> {
+        self.metadata.key("makepad").and_then(|value| value.key(platform_key(os)))
+    }
+}
+
+/// The `[package.metadata.makepad.*]` table name for `os`.
+pub(super) fn platform_key(os: AppleOs) -> &'static str {
+    match os {
+        AppleOs::Ios => "ios",
+        AppleOs::Tvos => "tvos",
+    }
 }
 
 /// Load an optional app-owned plist relative to the selected Cargo package,
 /// never the invoking workspace directory. iOS and tvOS configure it separately.
+/// Builds read it with the rest of the bundle settings (`extensions::BundleConfig`).
+#[cfg(test)]
 pub(super) fn load(cwd: &Path, build_crate: &str, os: AppleOs) -> Result<Option<InfoPlist>, String> {
-    // Let Cargo parse the manifest and resolve the selected workspace member.
-    // A file URL from `cargo pkgid` is not a filesystem path (e.g. `%20`).
-    let output = Command::new("cargo")
-        .args(["metadata", "--no-deps", "--format-version", "1"])
-        .current_dir(cwd)
-        .output()
-        .map_err(|e| format!("Cannot read Cargo metadata for {}: {e}", cwd.join("Cargo.toml").display()))?;
-    if !output.status.success() {
-        return Err(format!("Cannot read Cargo metadata for {}: {}",
-            cwd.join("Cargo.toml").display(), String::from_utf8_lossy(&output.stderr)));
-    }
-    let json = std::str::from_utf8(&output.stdout)
-        .map_err(|e| format!("Cargo metadata is not UTF-8: {e}"))?;
-    let metadata = CargoMetadata::deserialize_json_lenient(json)
-        .map_err(|e| format!("Cannot parse Cargo metadata: {e:?}"))?;
-    let package = metadata.packages.iter().find(|package| {
-        package.name == build_crate || package.id == build_crate
-            || format!("{}@{}", package.name, package.version) == build_crate
-    }).ok_or_else(|| format!("Cargo metadata does not contain package {build_crate}"))?;
-    let manifest = Path::new(&package.manifest_path);
-    let crate_dir = manifest.parent()
-        .ok_or_else(|| format!("Cargo returned an invalid manifest path: {}", manifest.display()))?;
-    let platform = match os {
-        AppleOs::Ios => "ios",
-        AppleOs::Tvos => "tvos",
-    };
-    let key = format!("package.metadata.makepad.{platform}.info_plist");
-    let configured = package.metadata.key("makepad")
-        .and_then(|value| value.key(platform))
-        .and_then(|value| value.key("info_plist"));
+    load_from(&PackageMetadata::read(cwd, build_crate)?, os)
+}
+
+/// Like `load`, from metadata that's already read.
+pub(super) fn load_from(package: &PackageMetadata, os: AppleOs) -> Result<Option<InfoPlist>, String> {
+    let key = format!("package.metadata.makepad.{}.info_plist", platform_key(os));
+    let configured = package.platform_table(os).and_then(|value| value.key("info_plist"));
     let path = match configured {
         None => return Ok(None),
-        Some(JsonValue::String(path)) if !path.is_empty() => crate_dir.join(path),
-        _ => return Err(format!("{key} in {} must be a nonempty path string", manifest.display())),
+        Some(JsonValue::String(path)) if !path.is_empty() => package.crate_dir.join(path),
+        _ => return Err(format!("{key} in {} must be a nonempty path string", package.manifest.display())),
     };
-    let xml = read_dictionary(&path)
-        .map_err(|e| format!("Cannot read custom Info.plist {}: {e}", path.display()))?;
-    Ok(Some(InfoPlist { path, xml }))
+    InfoPlist::read(path).map(Some)
 }
 
 impl InfoPlist {
+    /// Reads the custom plist at `path`.
+    pub(super) fn read(path: PathBuf) -> Result<Self, String> {
+        let xml = read_dictionary(&path)
+            .map_err(|e| format!("Cannot read custom Info.plist {}: {e}", path.display()))?;
+        Ok(Self { path, xml })
+    }
+
     /// Replace whole top-level values, preserving types and unspecified defaults.
     /// Bundle identity and executable stay controlled by the build's CLI inputs:
     /// changing them here would disagree with signing and simulator launch paths.
     pub(super) fn merge(&self, generated: &str) -> Result<String, String> {
-        self.merge_inner(generated)
+        self.merge_inner(generated, &[], &[])
             .map_err(|e| format!("Cannot merge custom Info.plist {}: {e}", self.path.display()))
     }
 
-    fn merge_inner(&self, generated: &str) -> Result<String, String> {
+    /// Like `merge`, for an app extension's plist: `NSExtension` merges key by key instead,
+    /// and its extension point and principal class stay those of the Cargo.toml settings.
+    pub(super) fn merge_extension(&self, generated: &str) -> Result<String, String> {
+        self.merge_inner(
+            generated,
+            &["NSExtension"],
+            &["NSExtension.NSExtensionPointIdentifier", "NSExtension.NSExtensionPrincipalClass"],
+        )
+        .map_err(|e| format!("Cannot merge custom Info.plist {}: {e}", self.path.display()))
+    }
+
+    /// `nested` are dictionaries whose keys merge one by one; `locked` are key paths that
+    /// must keep their generated values, in addition to the bundle identity and executable.
+    fn merge_inner(&self, generated: &str, nested: &[&str], locked: &[&str]) -> Result<String, String> {
         let temporary = TemporaryDirectory::new()?;
         let defaults = temporary.0.join("defaults.plist");
         let merged = temporary.0.join("merged.plist");
@@ -99,7 +159,23 @@ impl InfoPlist {
             .current_dir(&temporary.0)
             .args(["-c", "Merge defaults.plist", "merged.plist"]))?;
 
-        for key in ["CFBundleIdentifier", "CFBundleExecutable"] {
+        for key in nested {
+            // A custom dictionary replaced the generated one; add back the keys it lacks.
+            let kind = run_command(Command::new("/usr/bin/plutil")
+                .current_dir(&temporary.0)
+                .args(["-type", key, "--", "merged.plist"]))?;
+            if kind.trim() != "dictionary" {
+                return Err(format!("{key} must be a dictionary"));
+            }
+            run_command(Command::new("/usr/bin/plutil")
+                .current_dir(&temporary.0)
+                .args(["-extract", key, "xml1", "-o", "nested.plist", "--", "defaults.plist"]))?;
+            run_command(Command::new("/usr/libexec/PlistBuddy")
+                .current_dir(&temporary.0)
+                .args(["-c", &format!("Merge nested.plist :{key}"), "merged.plist"]))?;
+        }
+
+        for &key in ["CFBundleIdentifier", "CFBundleExecutable"].iter().chain(locked) {
             // Compare typed, canonical XML so e.g. a boolean cannot pass as a
             // string. Check after merging so absent custom keys need no special
             // handling, and all command failures remain errors.
@@ -107,9 +183,11 @@ impl InfoPlist {
                 .args(["-extract", key, "xml1", "-o", "-", "--"])
                 .arg(path));
             if extract(&merged)? != extract(&defaults)? {
-                return Err(format!(
-                    "cannot change {key}; use the Apple build options and Cargo binary target instead",
-                ));
+                return Err(if locked.contains(&key) {
+                    format!("cannot change {key}; set it in the extension's Cargo.toml settings instead")
+                } else {
+                    format!("cannot change {key}; use the Apple build options and Cargo binary target instead")
+                });
             }
         }
         read_dictionary(&merged)

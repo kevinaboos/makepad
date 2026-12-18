@@ -1,7 +1,12 @@
+use crate::apple::entitlements;
+use crate::apple::extensions::{select_profile, BundleConfig};
+use crate::apple::plist::{self, Plist};
 use crate::apple::{AppleOs, AppleTarget};
 use crate::font_assets::{is_font_path, remove_existing_fonts, FontAssetManifest, FontPackage};
+use crate::makepad_network::digest::Sha1;
 use crate::makepad_shell::*;
 use crate::utils::*;
+use makepad_micro_serde::{DeJson, JsonValue};
 use std::path::{Path, PathBuf};
 
 const IOS_DEPLOYMENT_TARGET: &str = "15.0";
@@ -32,17 +37,31 @@ pub struct PlistValues {
 pub struct ParsedProfiles {
     profiles: Vec<ProvisionData>,
     certs: Vec<(String, String)>,
-    devices: Vec<(String, String)>,
+    devices: Vec<Device>,
+}
+
+/// A physical device that's connected or paired.
+struct Device {
+    name: String,
+    udid: String,
+    /// devicectl's CoreDevice identifier, which cargo-makepad used to list instead of the UDID.
+    core_device_id: Option<String>,
 }
 
 impl ParsedProfiles {
-    fn profile(&self, v: &str) -> Option<&PathBuf> {
-        for profile in &self.profiles {
-            if profile.uuid.starts_with(v) {
-                return Some(&profile.path);
-            }
+    /// The profile `v` names: a file if it contains a `/`, else the start of an installed one's UUID.
+    fn find_profile(&self, v: &str) -> Result<ProvisionData, String> {
+        if v.contains('/') {
+            return ProvisionData::parse(&PathBuf::from(v))
+                .ok_or_else(|| format!("Cannot read the provisioning profile {v}"));
         }
-        None
+        self.profiles
+            .iter()
+            .find(|profile| profile.uuid.starts_with(v))
+            .cloned()
+            .ok_or_else(|| {
+                format!("No installed provisioning profile has a UUID starting with {v}; `cargo makepad apple list` lists them")
+            })
     }
 
     fn cert<'a>(&'a self, v: &'a str) -> Option<&'a str> {
@@ -54,24 +73,66 @@ impl ParsedProfiles {
         Some(v)
     }
 
-    fn device<'a>(&'a self, v: &'a str) -> Option<&'a str> {
-        for device in &self.devices {
-            if device.0 == v {
-                return Some(&device.1);
-            }
-            if device.1.starts_with(v) {
-                return Some(&device.1);
+    /// The UDID of the device `v` names: by name, UDID or CoreDevice identifier, or the start
+    /// of either ID. Anything else is passed on as it is.
+    fn device<'a>(&'a self, v: &'a str) -> Result<&'a str, String> {
+        let ids = |device: &'a Device| {
+            std::iter::once(device.udid.as_str()).chain(device.core_device_id.as_deref())
+        };
+        let exact: Vec<&Device> = self
+            .devices
+            .iter()
+            .filter(|device| device.name == v || ids(device).any(|id| id == v))
+            .collect();
+        let matches = if exact.is_empty() {
+            self.devices
+                .iter()
+                .filter(|device| ids(device).any(|id| id.starts_with(v)))
+                .collect()
+        } else {
+            exact
+        };
+        match matches.as_slice() {
+            [] => Ok(v),
+            [device] => Ok(&device.udid),
+            _ => {
+                // Devices of one model share the start of their UDIDs.
+                let candidates: Vec<String> = matches
+                    .iter()
+                    .map(|device| format!("  - {} ({})", device.udid, device.name))
+                    .collect();
+                Err(format!(
+                    "--device={v} matches more than one device; pick one by its UDID:\n{}",
+                    candidates.join("\n")
+                ))
             }
         }
-        Some(v)
     }
 
     pub fn println(&self) {
         println!("--------------  Provisioning profiles found: --------------");
         for prov in &self.profiles {
             println!("Hex: {}", prov.uuid);
+            println!("    name: {}", prov.name);
             println!("    team: {}", prov.team_ident);
             println!("    app-identifier: {}", prov.app_identifier);
+            println!("    expires: {}", prov.expiration_date);
+            // What an app or extension may ask for in its entitlements file.
+            let grants = Plist::Dict(
+                prov.entitlements
+                    .as_dict()
+                    .unwrap_or_default()
+                    .iter()
+                    .filter(|(key, _)| {
+                        !matches!(
+                            key.as_str(),
+                            "application-identifier" | "com.apple.developer.team-identifier"
+                        )
+                    })
+                    .cloned()
+                    .collect(),
+            );
+            println!("    entitlements: {}", entitlements::summary(&grants));
             for device in &prov.devices {
                 println!("    device: {}", device);
             }
@@ -90,7 +151,7 @@ impl ParsedProfiles {
 
         println!("-------------- Devices: --------------");
         for device in &self.devices {
-            println!("Hex: {}   Name: {}", device.1, device.0);
+            println!("Hex: {}   Name: {}", device.udid, device.name);
         }
         println!("\nplease set --device=<> to the right device name or hex string, comma separated for multiple\n");
     }
@@ -146,17 +207,7 @@ pub fn parse_profiles() -> Result<ParsedProfiles, String> {
         }
     }
 
-    let device_list = shell_env_cap(&[], &cwd, "xcrun", &["devicectl", "list", "devices"])?;
-    let mut devices = Vec::new();
-    for device in device_list.split('\n') {
-        if let Some(name) = device.split_whitespace().nth(0) {
-            if let Some(ident) = device.split_whitespace().nth(2) {
-                if ident.split("-").count() == 5 {
-                    devices.push((name.into(), ident.into()));
-                }
-            }
-        }
-    }
+    let mut devices = list_physical_devices(&cwd)?;
 
     // Also discover devices via ios-deploy for older iOS versions (< 17)
     if let Ok(ios_deploy_list) = shell_env_cap(
@@ -171,14 +222,14 @@ pub fn parse_profiles() -> Result<ParsedProfiles, String> {
                 if let Some(end) = rest.find(' ') {
                     let udid = rest[..end].to_string();
                     // Don't add if already present (devicectl UUID format differs from UDID)
-                    if !devices.iter().any(|(_, id)| id == &udid) {
+                    if !devices.iter().any(|device| device.udid == udid) {
                         let name = line
                             .split("a.k.a. '")
                             .nth(1)
                             .and_then(|s| s.split('\'').next())
                             .unwrap_or("iOS Device")
                             .to_string();
-                        devices.push((name, udid));
+                        devices.push(Device { name, udid, core_device_id: None });
                     }
                 }
             }
@@ -190,6 +241,49 @@ pub fn parse_profiles() -> Result<ParsedProfiles, String> {
         certs,
         devices,
     })
+}
+
+/// Every physical device `devicectl` knows. Its table has names with spaces and UDIDs of
+/// varying shapes, so this reads its JSON output instead.
+fn list_physical_devices(cwd: &Path) -> Result<Vec<Device>, String> {
+    let json_path = std::env::temp_dir().join(format!("cargo-makepad-devices-{}.json", std::process::id()));
+    let json_arg = json_path.to_string_lossy().to_string();
+    let listed = shell_env_cap(
+        &[],
+        cwd,
+        "xcrun",
+        &["devicectl", "list", "devices", "--quiet", "--json-output", &json_arg],
+    );
+    let json = std::fs::read_to_string(&json_path);
+    let _ = std::fs::remove_file(&json_path);
+    listed?;
+    let json = json.map_err(|e| format!("Cannot read the device list from devicectl: {e}"))?;
+    let value = JsonValue::deserialize_json_lenient(&json)
+        .map_err(|e| format!("Cannot parse the device list from devicectl: {e:?}"))?;
+    let mut devices = Vec::new();
+    let listed = value.key("result").and_then(|result| result.key("devices"));
+    for device in listed.and_then(JsonValue::as_array).map(Vec::as_slice).unwrap_or_default() {
+        // Newer Xcodes put everything under `properties` and deprecate the older keys.
+        let properties = device.key("properties");
+        let hardware = properties
+            .and_then(|properties| properties.key("hardware"))
+            .or_else(|| device.key("hardwareProperties"));
+        let field = |value: Option<&JsonValue>, key: &str| {
+            value.and_then(|value| value.key(key)).and_then(JsonValue::as_str).map(str::to_string)
+        };
+        if field(hardware, "reality").as_deref() != Some("physical") {
+            continue;
+        }
+        let core_device_id = field(Some(device), "identifier");
+        let Some(udid) = field(hardware, "udid").or_else(|| core_device_id.clone()) else {
+            continue;
+        };
+        let name = field(properties.and_then(|properties| properties.key("state")), "name")
+            .or_else(|| field(device.key("deviceProperties"), "name"))
+            .unwrap_or_else(|| "iOS Device".to_string());
+        devices.push(Device { name, udid, core_device_id });
+    }
+    Ok(devices)
 }
 /*
 pub fn list_profiles()->Result<(), String>{
@@ -418,33 +512,6 @@ impl PlistValues {
             name = self.name,
             executable = self.executable,
             version = self.version,
-        )
-    }
-}
-
-pub struct Scent {
-    app_id: String,
-    team_id: String,
-}
-
-impl Scent {
-    fn to_scent_file(&self) -> String {
-        format!(
-            r#"
-            <?xml version="1.0" encoding="UTF-8"?>
-            <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-            <plist version="1.0">
-                <dict>
-                    <key>application-identifier</key>
-                    <string>{0}</string>
-                    <key>com.apple.developer.team-identifier</key>
-                    <string>{1}</string>
-                    <key>get-task-allow</key>
-                    <true/>
-                </dict>
-            </plist>
-        "#,
-            self.app_id, self.team_id
         )
     }
 }
@@ -695,23 +762,25 @@ pub struct IosBuildResult {
     pub font_manifest: FontAssetManifest,
 }
 
+/// Builds the app's binary and its extensions' binaries, and bundles them with the app's
+/// Info.plist and icons. On the simulator, binaries embed their entitlements files.
 pub fn build(
     stable: bool,
     org: &str,
     product: &str,
     args: &[String],
     apple_target: AppleTarget,
+    config: &BundleConfig,
 ) -> Result<IosBuildResult, String> {
     let build_crate = get_build_crate_from_args(args)?;
     let cwd = std::env::current_dir().unwrap();
-    let info_plist = crate::apple::info_plist::load(&cwd, build_crate, apple_target.os())?;
+    let info_plist = config.info_plist.as_ref();
     let info_plist_requests = if matches!(apple_target.os(), AppleOs::Ios) {
         crate::apple::info_plist::collect_requests(build_crate, apple_target.toolchain(), args)?
     } else {
         Vec::new()
     };
-    let binary_name =
-        get_package_binary_name(build_crate).unwrap_or_else(|| build_crate.to_string());
+    let binary_name = config.app_bin.clone();
 
     // Capitalize the first letter for the user-visible name (CFBundleDisplayName /
     // CFBundleName) so the iOS home-screen icon doesn't show a lowercased crate name,
@@ -746,29 +815,7 @@ pub fn build(
     let target_dir_str = target_dir.to_string_lossy().to_string();
     let target_dir_arg = format!("--target-dir={target_dir_str}");
     let target_opt = format!("--target={}", apple_target.toolchain());
-
-    // Channel resolution lives on AppleTarget: tvOS always nightly (build-std),
-    // iOS stable unless `--nightly`. This keeps the build channel consistent
-    // with what `install-toolchain` provisioned for the same target.
-    let base_args = &[
-        "run",
-        apple_target.rust_channel(stable),
-        "cargo",
-        "build",
-        &target_opt,
-        &target_dir_arg,
-    ];
-
-    let mut args_out = Vec::new();
-    args_out.extend_from_slice(base_args);
-    for arg in args {
-        args_out.push(arg);
-    }
-
-    if apple_target.needs_build_std() {
-        args_out.push("-Z");
-        args_out.push("build-std=std");
-    }
+    let profile = get_profile_from_args(args);
 
     let mut rust_env = vec![
         ("RUST_BACKTRACE", "1"),
@@ -780,11 +827,86 @@ pub fn build(
         rust_env.push(("IPHONEOS_DEPLOYMENT_TARGET", IOS_DEPLOYMENT_TARGET));
         rust_env.push(("IPHONESIMULATOR_DEPLOYMENT_TARGET", IOS_DEPLOYMENT_TARGET));
     }
-    shell_env(&rust_env, &cwd, "rustup", &args_out)?;
+
+    // The app's binary first, then its extensions' binaries.
+    let bins: Vec<&str> = std::iter::once(binary_name.as_str())
+        .chain(config.extensions.iter().map(|ext| ext.bin.as_str()))
+        .collect();
+    if !config.extensions.is_empty() {
+        let appexes: Vec<String> = config
+            .extensions
+            .iter()
+            .map(|ext| format!("`{}` as PlugIns/{}.appex", ext.bin, ext.name))
+            .collect();
+        println!("Bundling `{binary_name}` as the app, {}", appexes.join(", "));
+    }
+    // Simulator binaries carry their entitlements in a section, which only the binary's own link
+    // can add. `cargo rustc` passes the linker arguments to that one binary, so other crates'
+    // builds (and RUSTFLAGS from the app's .cargo/config.toml) stay as they are.
+    let mut link_args: Vec<Vec<String>> = vec![Vec::new(); bins.len()];
+    if apple_target.is_simulator() {
+        let dir = target_dir.join(format!(
+            "makepad-apple-app/{}/{profile}/entitlements",
+            apple_target.toolchain()
+        ));
+        let requested = std::iter::once(config.entitlements.as_ref())
+            .chain(config.extensions.iter().map(|ext| ext.entitlements.as_ref()));
+        for ((bin, requested), link_args) in bins.iter().zip(requested).zip(&mut link_args) {
+            if let Some(requested) = requested {
+                *link_args = entitlements::simulator_link_args(requested, &dir, bin)?;
+            }
+        }
+    }
+
+    // Channel resolution lives on AppleTarget: tvOS always nightly (build-std),
+    // iOS stable unless `--nightly`. This keeps the build channel consistent
+    // with what `install-toolchain` provisioned for the same target.
+    let cargo_args = |command: &'static str| {
+        let mut args_out: Vec<String> = ["run", apple_target.rust_channel(stable), "cargo", command]
+            .iter()
+            .map(|arg| arg.to_string())
+            .collect();
+        args_out.push(target_opt.clone());
+        args_out.push(target_dir_arg.clone());
+        args_out
+    };
+    let build_std = |args_out: &mut Vec<String>| {
+        if apple_target.needs_build_std() {
+            args_out.push("-Z".to_string());
+            args_out.push("build-std=std".to_string());
+        }
+    };
+    if link_args.iter().all(Vec::is_empty) {
+        let mut args_out = cargo_args("build");
+        args_out.extend(args.iter().cloned());
+        // Without extensions this is the plain build it always was.
+        if !config.extensions.is_empty() {
+            for bin in &bins {
+                args_out.push("--bin".to_string());
+                args_out.push(bin.to_string());
+            }
+        }
+        build_std(&mut args_out);
+        let args_out: Vec<&str> = args_out.iter().map(String::as_str).collect();
+        shell_env(&rust_env, &cwd, "rustup", &args_out)?;
+    } else {
+        for (bin, link_args) in bins.iter().zip(&link_args) {
+            let mut args_out = cargo_args("rustc");
+            args_out.extend(without_bin_selection(args));
+            args_out.push("--bin".to_string());
+            args_out.push(bin.to_string());
+            build_std(&mut args_out);
+            if !link_args.is_empty() {
+                args_out.push("--".to_string());
+                args_out.extend(link_args.iter().cloned());
+            }
+            let args_out: Vec<&str> = args_out.iter().map(String::as_str).collect();
+            shell_env(&rust_env, &cwd, "rustup", &args_out)?;
+        }
+    }
 
     // Read the application contract directly from the freshly linked Mach-O before copying or
     // signing can transform the binary.
-    let profile = get_profile_from_args(args);
     let build_dir = target_dir.join(format!("{}/{profile}/", apple_target.toolchain()));
     let src_bin = target_dir.join(format!(
         "{}/{profile}/{binary_name}",
@@ -819,6 +941,25 @@ pub fn build(
 
     cp(&src_bin, &dst_bin, false)?;
 
+    // PlugIns holds exactly the configured extensions, so a removed one doesn't linger.
+    let plugins_dir = app_dir.join("PlugIns");
+    if plugins_dir.exists() {
+        rmdir(&plugins_dir)?;
+    }
+    if !config.extensions.is_empty() {
+        let app_plist = plist::parse(&plist_contents)
+            .map_err(|e| format!("Cannot read the app's generated Info.plist: {e}"))?;
+        for ext in &config.extensions {
+            ext.bundle(
+                &app_dir,
+                &plist.identifier,
+                &app_plist,
+                apple_target,
+                &build_dir.join(&ext.bin),
+            )?;
+        }
+    }
+
     Ok(IosBuildResult {
         build_dir,
         app_dir,
@@ -828,27 +969,34 @@ pub fn build(
     })
 }
 
-pub fn run_on_sim(
-    apple_args: AppleArgs,
+/// `args` without the cargo flags that pick binaries, for a `cargo rustc` that picks one itself.
+fn without_bin_selection(args: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        if arg == "--bin" {
+            args.next();
+        } else if arg != "--bins" && !arg.starts_with("--bin=") {
+            out.push(arg.clone());
+        }
+    }
+    out
+}
+
+/// Builds the app for the simulator, ready to install: binaries, Info.plist, resources and
+/// extensions, signed ad hoc when it has extensions or entitlements.
+pub fn build_for_simulator(
+    stable: bool,
+    org: &str,
+    app: Option<String>,
     args: &[String],
     apple_target: AppleTarget,
-) -> Result<(), String> {
-    if apple_args.org.is_none() {
-        return Err("Please set --org=org before run-sim.".to_string());
-    }
-
+) -> Result<IosBuildResult, String> {
+    let cwd = std::env::current_dir().unwrap();
     let build_crate = get_build_crate_from_args(args)?;
-    let default_app =
-        get_package_binary_name(build_crate).unwrap_or_else(|| build_crate.to_string());
-
-    let result = build(
-        apple_args.stable,
-        &apple_args.org.unwrap_or("orgname".to_string()),
-        &apple_args.app.unwrap_or(default_app),
-        args,
-        apple_target,
-    )?;
-    let build_crate = get_build_crate_from_args(args)?;
+    let config = BundleConfig::load(&cwd, build_crate, apple_target.os())?;
+    let app = app.unwrap_or_else(|| config.app_bin.clone());
+    let result = build(stable, org, &app, args, apple_target, &config)?;
     copy_resources(
         &result.app_dir,
         build_crate,
@@ -856,14 +1004,50 @@ pub fn run_on_sim(
         apple_target,
         &result.font_manifest,
     )?;
+    if config.has_extras() {
+        // Extensions are nested code, so they're signed before the app that seals them.
+        // These signatures carry no entitlements: the simulator reads those from the binaries.
+        for ext in &config.extensions {
+            codesign(&cwd, "-", None, &ext.appex_dir(&result.app_dir))?;
+        }
+        codesign(&cwd, "-", None, &result.app_dir)?;
+    }
+    Ok(result)
+}
+
+/// Signs `path` (a binary or a bundle) with `identity`, `-` meaning ad hoc.
+fn codesign(cwd: &Path, identity: &str, entitlements: Option<&Path>, path: &Path) -> Result<(), String> {
+    let mut args = vec!["--force", "--timestamp=none", "--sign", identity];
+    let entitlements = entitlements.map(|path| path.to_string_lossy().to_string());
+    if let Some(entitlements) = &entitlements {
+        args.extend(["--entitlements", entitlements.as_str(), "--generate-entitlement-der"]);
+    }
+    let path = path.to_string_lossy();
+    args.push(&path);
+    shell_env_cap(&[], cwd, "codesign", &args)?;
+    Ok(())
+}
+
+pub fn run_on_sim(
+    apple_args: AppleArgs,
+    args: &[String],
+    apple_target: AppleTarget,
+) -> Result<(), String> {
+    let Some(org) = apple_args.org else {
+        return Err("Please set --org=org before run-sim.".to_string());
+    };
+
+    let result = build_for_simulator(apple_args.stable, &org, apple_args.app, args, apple_target)?;
     let app_dir = result.app_dir.into_os_string().into_string().unwrap();
+    // --device picks a simulator by name or UDID; without it, the booted one.
+    let simulator = apple_args.device_identifier.as_deref().unwrap_or("booted");
 
     let cwd = std::env::current_dir().unwrap();
     shell_env(
         &[],
         &cwd,
         "xcrun",
-        &["simctl", "install", "booted", &app_dir],
+        &["simctl", "install", simulator, &app_dir],
     )?;
 
     shell_env(
@@ -874,7 +1058,7 @@ pub fn run_on_sim(
             "simctl",
             "launch",
             "--console",
-            "booted",
+            simulator,
             &result.plist.identifier,
         ],
     )?;
@@ -882,187 +1066,99 @@ pub fn run_on_sim(
     Ok(())
 }
 
-#[derive(Debug)]
-struct ProvisionData {
-    team_ident: String,
-    app_identifier: String,
-    devices: Vec<String>,
-    path: PathBuf,
-    uuid: String,
+/// An installed provisioning profile: who and what it lets sign, and with which entitlements.
+#[derive(Clone, Debug)]
+pub(super) struct ProvisionData {
+    pub(super) name: String,
+    pub(super) team_ident: String,
+    /// `<team>.<bundle id>`, or a wildcard like `<team>.*`.
+    pub(super) app_identifier: String,
+    pub(super) devices: Vec<String>,
+    /// Enterprise profiles run on any device.
+    pub(super) provisions_all_devices: bool,
+    /// The SHA-1 of each certificate that may sign with it, in uppercase hex.
+    pub(super) certificates: Vec<String>,
+    /// ISO 8601 in UTC, as the profile has them.
+    pub(super) creation_date: String,
+    pub(super) expiration_date: String,
+    /// What signatures made with it may contain.
+    pub(super) entitlements: Plist,
+    pub(super) path: PathBuf,
+    pub(super) uuid: String,
 }
 
-struct XmlParser<'a> {
-    data: &'a [u8],
-    pos: usize,
-}
-
-#[derive(Debug)]
-enum XmlResult {
-    OpenTag(String),
-    CloseTag(String),
-    SelfCloseTag,
-    Data(String),
-}
-
-impl<'a> XmlParser<'a> {
-    fn new(data: &'a [u8]) -> Self {
-        Self { data, pos: 0 }
-    }
-    fn next(&mut self) -> Result<XmlResult, ()> {
-        // consume all whitespaces
-        #[derive(Debug)]
-        enum State {
-            WhiteSpace,
-            TagName(bool, bool, usize),
-            Data(usize),
-        }
-        let mut state = State::WhiteSpace;
-        while self.pos < self.data.len() {
-            match state {
-                State::WhiteSpace => {
-                    if self.data[self.pos] == ' ' as u8
-                        || self.data[self.pos] == '\t' as u8
-                        || self.data[self.pos] == '\n' as u8
-                    {
-                        self.pos += 1;
-                    } else if self.data[self.pos] == '<' as u8 {
-                        self.pos += 1;
-                        state = State::TagName(false, false, self.pos)
-                    } else {
-                        state = State::Data(self.pos);
-                        self.pos += 1;
-                    }
-                }
-                State::TagName(is_close, self_closing, start) => {
-                    if self.data[self.pos] == '/' as u8 {
-                        if self.pos == start {
-                            state = State::TagName(true, false, start + 1);
-                        } else {
-                            state = State::TagName(true, true, start);
-                        }
-                        self.pos += 1;
-                    } else if self.data[self.pos] == '>' as u8 {
-                        let end = if self_closing { self.pos - 1 } else { self.pos };
-                        let name = std::str::from_utf8(&self.data[start..end])
-                            .unwrap()
-                            .to_string();
-                        self.pos += 1;
-                        if is_close {
-                            if self_closing {
-                                return Ok(XmlResult::SelfCloseTag);
-                            } else {
-                                return Ok(XmlResult::CloseTag(name));
-                            }
-                        } else {
-                            return Ok(XmlResult::OpenTag(name));
-                        }
-                    } else {
-                        self.pos += 1;
-                    }
-                }
-                State::Data(start) => {
-                    if self.data[self.pos] == '<' as u8 {
-                        let body = std::str::from_utf8(&self.data[start..self.pos])
-                            .unwrap()
-                            .to_string();
-                        return Ok(XmlResult::Data(body));
-                    } else {
-                        self.pos += 1;
-                    }
-                }
-            }
-        }
-        Err(())
-    }
-}
 impl ProvisionData {
-    fn parse(path: &PathBuf) -> Option<ProvisionData> {
-        let bytes = std::fs::read(&path).unwrap();
-        let mut devices = Vec::new();
-        let mut team_ident = None;
-        let mut app_identifier = None;
-        let mut uuid = None;
-        fn find_entitlements(bytes: &[u8]) -> Option<&[u8]> {
-            let head = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">";
-            let start_bytes = head.as_bytes();
-            for i in 0..(bytes.len() - start_bytes.len() + 1) {
-                if bytes[i..(i + start_bytes.len())] == *start_bytes {
-                    return Some(&bytes[i + start_bytes.len()..]);
-                }
-            }
-            None
-        }
+    pub(super) fn parse(path: &PathBuf) -> Option<ProvisionData> {
+        let bytes = std::fs::read(path).ok()?;
+        // The plist sits unencrypted in the profile's CMS envelope; `security` decodes the
+        // rare one that can't be read in place.
+        let embedded = || {
+            let start = find(&bytes, b"<?xml")?;
+            let end = start + find(&bytes[start..], b"</plist>")? + b"</plist>".len();
+            plist::parse(std::str::from_utf8(&bytes[start..end]).ok()?).ok()
+        };
+        let decoded = || {
+            let cwd = std::env::current_dir().ok()?;
+            let path = path.to_str()?;
+            let xml = shell_env_cap(&[], &cwd, "security", &["cms", "-D", "-i", path]).ok()?;
+            plist::parse(&xml).ok()
+        };
+        let profile = embedded().or_else(decoded)?;
 
-        if let Some(xml) = find_entitlements(&bytes) {
-            let mut xml_parser = XmlParser::new(xml);
-            let mut stack = Vec::new();
-            let mut last_key = None;
-            while let Ok(xml) = xml_parser.next() {
-                //println!("{:?}", xml);
-                match xml {
-                    XmlResult::SelfCloseTag => {}
-                    XmlResult::OpenTag(tag) => {
-                        stack.push(tag);
-                    }
-                    XmlResult::CloseTag(tag) => {
-                        if stack.pop().unwrap() != tag {
-                            println!("ProvisionData parsing failed xml tag mismatch {}", tag);
-                        }
-                        if stack.len() == 0 {
-                            break;
-                        }
-                    }
-                    XmlResult::Data(data) => {
-                        if stack.last().unwrap() == "key" {
-                            last_key = Some(data);
-                        } else if let Some(last_key) = &last_key {
-                            match last_key.as_ref() {
-                                "ProvisionedDevices" => {
-                                    if stack.last().unwrap() == "string" {
-                                        devices.push(data);
-                                    }
-                                }
-                                "com.apple.developer.team-identifier" => {
-                                    if stack.last().unwrap() == "string" {
-                                        team_ident = Some(data);
-                                    }
-                                }
-                                "TeamIdentifier" => {
-                                    if stack.last().unwrap() == "string" {
-                                        team_ident = Some(data);
-                                    }
-                                }
-                                "application-identifier" => {
-                                    if stack.last().unwrap() == "string" {
-                                        app_identifier = Some(data);
-                                        //if !data.contains(app_id) {
-                                        //    return None
-                                        //}
-                                    }
-                                }
-                                "UUID" => {
-                                    if stack.last().unwrap() == "string" {
-                                        uuid = Some(data);
-                                    }
-                                }
-                                _ => (),
-                            }
-                        }
-                    }
+        let string = |value: Option<&Plist>| value.and_then(Plist::as_str).map(str::to_string);
+        let strings = |key: &str| -> Vec<String> {
+            profile
+                .get(key)
+                .and_then(Plist::as_array)
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|item| item.as_str().map(str::to_string))
+                .collect()
+        };
+        let date = |key: &str| match profile.get(key) {
+            Some(Plist::Date(date)) => date.clone(),
+            _ => String::new(),
+        };
+        let entitlements = profile
+            .get("Entitlements")
+            .cloned()
+            .unwrap_or(Plist::Dict(Vec::new()));
+        let team_ident = strings("TeamIdentifier")
+            .into_iter()
+            .next()
+            .or_else(|| string(entitlements.get("com.apple.developer.team-identifier")))?;
+        let certificates = profile
+            .get("DeveloperCertificates")
+            .and_then(Plist::as_array)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|certificate| match certificate {
+                Plist::Data(der) => {
+                    let mut sha1 = Sha1::new();
+                    sha1.update(der);
+                    Some(sha1.finalise().iter().map(|byte| format!("{byte:02X}")).collect())
                 }
-            }
-        }
-        if team_ident.is_none() {
-            return None;
-        }
+                _ => None,
+            })
+            .collect();
         Some(ProvisionData {
-            devices,
-            uuid: uuid.unwrap(),
-            app_identifier: app_identifier.unwrap(),
-            team_ident: team_ident.unwrap(),
+            name: string(profile.get("Name")).unwrap_or_default(),
+            app_identifier: string(entitlements.get("application-identifier"))?,
+            uuid: string(profile.get("UUID"))?,
+            devices: strings("ProvisionedDevices"),
+            provisions_all_devices: profile.get("ProvisionsAllDevices") == Some(&Plist::Bool(true)),
+            certificates,
+            creation_date: date("CreationDate"),
+            expiration_date: date("ExpirationDate"),
+            team_ident,
+            entitlements,
             path: path.clone(),
         })
     }
+}
+
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|window| window == needle)
 }
 
 pub fn copy_resources(
@@ -1207,6 +1303,8 @@ pub struct AppleArgs {
     pub device_identifier: Option<String>,
     pub app: Option<String>,
     pub org: Option<String>,
+    /// `--extension-profile=<bundle_id_suffix>:<profile>`, as (suffix, profile) pairs.
+    pub extension_profiles: Vec<(String, String)>,
 }
 
 pub fn run_on_device(
@@ -1218,100 +1316,144 @@ pub fn run_on_device(
     // lets parse the inputs
     let parsed = parse_profiles()?;
 
-    let provision = apple_args.provisioning_profile.as_ref().and_then(|v| {
-        if v.contains('/') {
-            ProvisionData::parse(&PathBuf::from(v))
-        } else {
-            let v = parsed.profile(v).expect("cannot find provisioning profile");
-            ProvisionData::parse(v)
-        }
-    });
-
-    if provision.is_none()
-        || apple_args.provisioning_profile.is_none()
-        || apple_args.signing_identity.is_none()
-        || apple_args.device_identifier.is_none()
-    {
+    let (Some(profile_arg), Some(_), Some(device_arg)) = (
+        apple_args.provisioning_profile.as_deref(),
+        apple_args.signing_identity.as_deref(),
+        apple_args.device_identifier.as_deref(),
+    ) else {
         // lets list the provisioning profiles.
         println!("Error: missing provisioning profile, signing idenity or device identifier");
         parsed.println();
         return Err("please provide missing arguments BEFORE run-device".into());
-    }
-    let provision = provision.unwrap();
-
-    let org = apple_args.org.unwrap();
-
-    let build_crate = get_build_crate_from_args(args)?;
-    let default_app =
-        get_package_binary_name(build_crate).unwrap_or_else(|| build_crate.to_string());
-    let app = apple_args.app.unwrap_or(default_app);
-
-    let result = build(apple_args.stable, &org, &app, args, apple_target)?;
-
-    let scent = Scent {
-        app_id: format!("{}.{}.{}", provision.team_ident, org, app),
-        team_id: provision.team_ident.to_string(),
+    };
+    let provision = parsed.find_profile(profile_arg)?;
+    let Some(org) = apple_args.org.as_deref() else {
+        return Err("Please set --org=org before run-device.".to_string());
     };
 
-    let target_dir = cargo_target_dir(&cwd);
-    let scent_file = target_dir.join(format!(
-        "makepad-apple-app/{}/release/{build_crate}.scent",
-        apple_target.toolchain()
-    ));
-    write_text(&scent_file, &scent.to_scent_file())?;
+    let build_crate = get_build_crate_from_args(args)?;
+    let config = BundleConfig::load(&cwd, build_crate, apple_target.os())?;
+    let app = apple_args.app.clone().unwrap_or_else(|| config.app_bin.clone());
+    let bundle_id = format!("{org}.{app}");
+
+    let cert = parsed
+        .cert(apple_args.signing_identity.as_ref().unwrap())
+        .expect("cannot find signing certificate");
+    // A name instead of a SHA-1 can't be matched against profiles' certificates.
+    let cert_sha1 = (cert.len() == 40 && cert.bytes().all(|b| b.is_ascii_hexdigit())).then_some(cert);
+    let devices: Vec<&str> = device_arg
+        .split(',')
+        .map(|device| parsed.device(device))
+        .collect::<Result<_, _>>()?;
+
+    // Check what every signature will contain before spending time on the build.
+    let app_entitlements = entitlements::for_device(
+        "the app",
+        &bundle_id,
+        config.entitlements.as_ref(),
+        &provision,
+        "Pass a profile for it with --profile.",
+    )?;
+    for (suffix, _) in &apple_args.extension_profiles {
+        if !config.extensions.iter().any(|ext| &ext.bundle_id_suffix == suffix) {
+            return Err(format!(
+                "--extension-profile names `{suffix}`, but no extension has that bundle_id_suffix"
+            ));
+        }
+    }
+    let now = utc_now_iso8601();
+    let mut signed_extensions = Vec::new();
+    for ext in &config.extensions {
+        let ext_bundle_id = ext.bundle_id(&bundle_id);
+        let chosen = apple_args
+            .extension_profiles
+            .iter()
+            .find(|(suffix, _)| suffix == &ext.bundle_id_suffix);
+        let (profile, passed_over) = match chosen {
+            Some((_, profile)) => (parsed.find_profile(profile)?, Vec::new()),
+            None => {
+                let (profile, passed_over) = select_profile(
+                    &parsed.profiles,
+                    &provision,
+                    &ext_bundle_id,
+                    cert_sha1,
+                    &devices,
+                    &now,
+                )?;
+                (profile.clone(), passed_over)
+            }
+        };
+        // A wildcard profile can't grant most capabilities, so tell why the extension's own wasn't used.
+        let why_wildcard = (!passed_over.is_empty()).then(|| {
+            format!(
+                "The wildcard profile \"{}\" was picked for {ext_bundle_id} because the ones for exactly that bundle id can't sign it:\n{}",
+                profile.name,
+                passed_over.join("\n")
+            )
+        });
+        let ext_entitlements = entitlements::for_device(
+            &format!("the extension {}", ext.name),
+            &ext_bundle_id,
+            ext.entitlements.as_ref(),
+            &profile,
+            &format!(
+                "Pass a profile for it with --extension-profile={}:<profile>.",
+                ext.bundle_id_suffix
+            ),
+        )
+        .map_err(|e| match &why_wildcard {
+            Some(why) => format!("{e}\n{why}"),
+            None => e,
+        })?;
+        if let Some(why) = &why_wildcard {
+            println!("{why}");
+        }
+        signed_extensions.push((ext, profile, ext_entitlements));
+    }
+
+    let result = build(apple_args.stable, org, &app, args, apple_target, &config)?;
 
     let dst_provision = result.app_dir.join("embedded.mobileprovision");
-    let app_dir = result.app_dir.into_os_string().into_string().unwrap();
-
     cp(&provision.path, &dst_provision, false)?;
 
     copy_resources(
-        Path::new(&app_dir),
+        &result.app_dir,
         build_crate,
         &result.build_dir,
         apple_target,
         &result.font_manifest,
     )?;
 
-    let cert = parsed
-        .cert(apple_args.signing_identity.as_ref().unwrap())
-        .expect("cannot find signing certificate");
+    // Extensions are nested code: each is signed, with its own profile, before the app seals them.
+    let signing_dir = result.app_dir.parent().unwrap_or(&result.app_dir);
+    for (ext, profile, ext_entitlements) in &signed_extensions {
+        let appex_dir = ext.appex_dir(&result.app_dir);
+        cp(&profile.path, &appex_dir.join("embedded.mobileprovision"), false)?;
+        let entitlements_file = signing_dir.join(format!("{}.appex.xcent", ext.name));
+        entitlements::write(&entitlements_file, ext_entitlements)?;
+        println!(
+            "Signing the extension {} with the profile \"{}\" ({}): {}",
+            ext.name,
+            profile.name,
+            profile.uuid,
+            entitlements::summary(ext_entitlements)
+        );
+        codesign(&cwd, cert, Some(&entitlements_file), &appex_dir)?;
+    }
 
-    shell_env_cap(
-        &[],
-        &cwd,
-        "codesign",
-        &[
-            "--force",
-            "--timestamp=none",
-            "--sign",
-            cert,
-            &result.dst_bin.into_os_string().into_string().unwrap(),
-        ],
-    )?;
+    let entitlements_file = signing_dir.join(format!("{build_crate}.app.xcent"));
+    entitlements::write(&entitlements_file, &app_entitlements)?;
+    println!(
+        "Signing the app with the profile \"{}\" ({}): {}",
+        provision.name,
+        provision.uuid,
+        entitlements::summary(&app_entitlements)
+    );
+    codesign(&cwd, cert, None, &result.dst_bin)?;
+    codesign(&cwd, cert, Some(&entitlements_file), &result.app_dir)?;
+    let app_dir = result.app_dir.into_os_string().into_string().unwrap();
 
-    shell_env_cap(
-        &[],
-        &cwd,
-        "codesign",
-        &[
-            "--force",
-            "--timestamp=none",
-            "--sign",
-            cert,
-            "--entitlements",
-            &scent_file.into_os_string().into_string().unwrap(),
-            "--generate-entitlement-der",
-            &app_dir,
-        ],
-    )?;
-
-    let cwd = std::env::current_dir().unwrap();
-    for device_identifier in apple_args.device_identifier.unwrap().split(",") {
-        let device_identifier = parsed
-            .device(device_identifier)
-            .expect("cannot find signing device");
-
+    for &device_identifier in &devices {
         // Try devicectl first, fall back to ios-deploy for older iOS (< 17)
         let devicectl_result = shell_env_cap(
             &[],

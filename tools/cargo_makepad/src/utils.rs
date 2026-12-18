@@ -86,6 +86,18 @@ pub fn generate_auto_version_code() -> u32 {
     v as u32
 }
 
+/// The current time in UTC as ISO 8601, like the dates in plists: `2026-05-04T16:07:09Z`.
+pub fn utc_now_iso8601() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let (y, m, d, h) = unix_to_utc_ymdh(secs);
+    let minute = secs % 3_600 / 60;
+    let second = secs % 60;
+    format!("{y:04}-{m:02}-{d:02}T{h:02}:{minute:02}:{second:02}Z")
+}
+
 /// Convert unix epoch seconds (UTC) to `(year, month, day, hour)` using the
 /// civil-from-days algorithm by Howard Hinnant (public domain).
 fn unix_to_utc_ymdh(secs: u64) -> (u32, u32, u32, u32) {

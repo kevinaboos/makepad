@@ -155,12 +155,34 @@ fn show_help() {
     println!(
         "       --device=<DEVICE_NAME>                    The device name to use for signing/provisioning"
     );
+    println!(
+        "                                                 (run-sim: a simulator UDID, default: the booted one)"
+    );
+    println!(
+        "       --extension-profile=<SUFFIX>:<PROFILE>    The profile for the app extension with that bundle_id_suffix"
+    );
+    println!(
+        "                                                 (default: the installed profile whose App ID fits it best)"
+    );
     println!();
     println!("    [package.metadata.makepad.ios] (or .tvos) in Cargo.toml:");
     println!("       info_plist = \"packaging/ios/Info.plist\"");
     println!("       Optional XML/binary plist dictionary, relative to the package directory.");
     println!("       Its top-level keys replace generated defaults before icons and signing.");
     println!("       CFBundleIdentifier and CFBundleExecutable must match the generated values.");
+    println!("       entitlements = \"packaging/ios/App.entitlements\"");
+    println!("       Optional entitlements plist, relative to the package directory. run-device checks");
+    println!("       each key against the provisioning profile (aps-environment comes from the profile);");
+    println!("       simulator builds embed the file in the binary unchecked.");
+    println!();
+    println!("    [[package.metadata.makepad.ios.extensions]] (or .tvos), one per app extension:");
+    println!("       bin = \"my_extension\"                         A [[bin]] of the package (the app's [[bin]] comes first)");
+    println!("       name = \"MyExtension\"                         Bundled as PlugIns/<name>.appex");
+    println!("       bundle_id_suffix = \"nse\"                     Appended to the app's bundle id after a dot");
+    println!("       extension_point = \"com.apple.usernotifications.service\"");
+    println!("       principal_class = \"MyNotificationService\"    Its NSExtensionPrincipalClass");
+    println!("       info_plist = \"packaging/ios/Ext-Info.plist\"  Optional, merged like the app's (NSExtension key by key)");
+    println!("       entitlements = \"packaging/ios/Ext.entitlements\"  Optional, checked against the extension's profile");
     println!();
     println!("    [package.metadata.ios-info-plist] in the Cargo.toml of any crate the app links (iOS only):");
     println!("       background-modes = [\"processing\"]               Added to UIBackgroundModes");
@@ -301,7 +323,19 @@ fn show_help() {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn main() -> Result<(), Cow<'static, str>> {
+fn main() -> std::process::ExitCode {
+    // Print errors as text, not Debug-quoted, so multi-line errors stay readable.
+    match run() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("Error: {error}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn run() -> Result<(), Cow<'static, str>> {
     let args: Vec<String> = std::env::args().collect();
 
     // Skip the first argument if it's the binary path or 'cargo'
