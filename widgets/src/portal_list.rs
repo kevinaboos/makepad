@@ -752,6 +752,8 @@ pub struct PortalList {
     /// (see [`Self::reached_start_margin`]). `Some(0)` is the default.
     #[live(Some(0u32))]
     reached_end_margin: Option<u32>,
+    /// Whether items that don't fill the viewport sit at its start. If not, they sit at its end,
+    /// like a chat with only a few messages.
     #[live(true)]
     align_top_when_empty: bool,
     #[live(false)]
@@ -779,6 +781,12 @@ pub struct PortalList {
     first_id: usize,
     #[rust]
     first_scroll: f64,
+    /// The value of `first_scroll` when the list rests at its start edge, as of the last draw.
+    ///
+    /// That's the space before the first item if the items don't fill the viewport and sit at its end
+    /// (see `align_top_when_empty`), or zero otherwise. Beyond this, the list is pulled past its start.
+    #[rust]
+    resting_gap: f64,
     #[rust(Vec2Index::X)]
     vec_index: Vec2Index,
 
@@ -977,6 +985,7 @@ impl PortalList {
         // is empty), we preserve the previous value rather than introducing
         // a spurious `false` that would cause downstream consumers to flicker.
         self.not_filling_viewport = false;
+        self.resting_gap = 0.0;
 
         let vi = self.vec_index;
         let mut visible_items = 0;
@@ -1017,7 +1026,6 @@ impl PortalList {
                 // a zero-size item appears in the middle of the visible range.
                 let drew_last_item = last_drawn_index == Some(self.range_end.saturating_sub(1));
 
-                let mut total_at_start = None;
                 if list[0].index == self.range_start {
                     let mut total = 0.0;
                     for item in list.iter() {
@@ -1027,25 +1035,22 @@ impl PortalList {
                         total += item.size.index(vi);
                     }
                     self.not_filling_viewport = total < viewport.size.index(vi);
-                    total_at_start = Some(total);
+                    if !self.align_top_when_empty {
+                        // The last items aren't drawn while the list is pulled so far past its start
+                        // that they're out of view, so go by their last known sizes.
+                        let undrawn = match (&self.height_tree, last_drawn_index) {
+                            (Some(tree), Some(last)) => tree.total() - tree.prefix_sum(last - self.range_start),
+                            _ => 0.0,
+                        };
+                        self.resting_gap = (viewport.size.index(vi) - total - undrawn).max(0.0);
+                    }
                 }
 
-                if list.first().unwrap().index == self.range_start && first_pos > 0.0 {
-                    // We're at the top of the list with a gap above the first item.
+                if list.first().unwrap().index == self.range_start && first_pos > self.resting_gap {
+                    // We're pulled past the start of the list, so there's a gap above the first item
+                    // (besides the one that bottom-aligned content rests with).
                     // We're also at the end if all content fits in the viewport.
                     self.at_end = self.not_filling_viewport && drew_last_item;
-
-                    // Content shorter than the viewport with bottom alignment rests
-                    // with a deliberate gap above the first item (the else-branch
-                    // below creates it); that gap is layout, not overscroll, so the
-                    // pin must leave it alone instead of snapping the content back
-                    // to the top on alternating draws.
-                    let resting_gap = match total_at_start {
-                        Some(total) if !self.align_top_when_empty && self.not_filling_viewport => {
-                            (viewport.size.index(vi) - total).max(0.0)
-                        }
-                        _ => 0.0,
-                    };
 
                     let min = match &self.scroll_state {
                         // The bounce spring and a live drag own the gap; its size comes
@@ -1053,7 +1058,7 @@ impl PortalList {
                         // edge bounces, though: every legitimate start gap is created
                         // under bounce_at_start, so on a non-bouncing start edge any
                         // gap is renormalization backlog and pins immediately.
-                        ScrollState::Pulldown { .. } | ScrollState::Drag { .. }
+                        ScrollState::Pulldown { at_start: true, .. } | ScrollState::Drag { .. }
                             if self.bounce_at_start =>
                         {
                             f64::INFINITY
@@ -1063,7 +1068,7 @@ impl PortalList {
                         // renormalization backlog from a fast coast is a layout artifact,
                         // not physical travel, and must not show as a giant bounce.
                         _ if self.stretching && self.bounce_at_start => f64::INFINITY,
-                        _ => resting_gap,
+                        _ => self.resting_gap,
                     };
 
                     let mut pos = first_pos.min(min);
@@ -1162,6 +1167,13 @@ impl PortalList {
 
                     if !first_id_changed {
                         self.first_scroll = start_pos;
+                    }
+                    // Float drift must not make a list at rest look like it's pulled past its start.
+                    if self.resting_gap > 0.0
+                        && self.first_id == self.range_start
+                        && (self.first_scroll - self.resting_gap).abs() < SMOOTH_SCROLL_TOLERANCE
+                    {
+                        self.first_scroll = self.resting_gap;
                     }
                 }
                 // Capture measured heights into height_tree and height_cache
@@ -1379,7 +1391,7 @@ impl PortalList {
             let reached_end = direction < 0.0 && self.at_end;
             let reached_start = direction > 0.0
                 && self.first_id == self.range_start
-                && self.first_scroll >= 0.0;
+                && self.first_scroll >= self.resting_gap;
             if reached_end || reached_start {
                 let edge_bounces = if reached_start {
                     self.bounce_at_start
@@ -1389,7 +1401,7 @@ impl PortalList {
                 if edge_bounces && velocity.abs() > 0.0 {
                     self.momentum = MomentumStream::Idle;
                     if reached_start {
-                        self.first_scroll = 0.0;
+                        self.first_scroll = self.resting_gap;
                     }
                     self.scroll_state = ScrollState::Pulldown {
                         next_frame: cx.new_next_frame(),
@@ -2035,14 +2047,11 @@ impl PortalList {
                 self.scroll_state = ScrollState::Stopped;
                 self.momentum = MomentumStream::Expected { since: e.time };
                 self.stretching = false;
-                if self.bounce_at_start
-                    && self.first_id == self.range_start
-                    && self.first_scroll > 0.0
-                {
+                if self.bounce_at_start && self.is_past_start() {
                     self.momentum = MomentumStream::Idle;
                     self.scroll_state = ScrollState::Pulldown {
                         next_frame: cx.new_next_frame(),
-                        x0: self.first_scroll,
+                        x0: self.first_scroll - self.resting_gap,
                         v0: 0.0,
                         clock: FrameClock::default(),
                         at_start: true,
@@ -2153,6 +2162,10 @@ impl PortalList {
         }
         let fingers_down = !clip_top && !transition_to_pulldown;
         let extent = self.area.rect(cx).size.index(self.vec_index);
+        let resting_gap = self.resting_gap;
+        // Items that don't fill the viewport are at both edges at once. If they're pulled past
+        // the start, moving back toward the end first undoes that pull.
+        let was_past_start = self.is_past_start();
 
         // A finger-driven gesture past the end edge stretches the rubber band
         // instead of scrolling. A finger on the screen follows the loose iOS
@@ -2161,6 +2174,7 @@ impl PortalList {
         if fingers_down
             && self.bounce_at_end
             && self.at_end
+            && !was_past_start
             && (delta < 0.0 || self.bounce_overshoot > 0.0)
         {
             let raw = stretch_raw(self.bounce_overshoot, extent, touch) - delta;
@@ -2179,31 +2193,27 @@ impl PortalList {
             && self.bounce_at_start
             && fingers_down
             && delta > 0.0
-            && self.first_scroll + delta > 0.0
+            && self.first_scroll + delta > resting_gap
         {
             // Same rubber band past the start edge: split the delta at the edge
             // and damp only the part beyond it.
-            let into = (-self.first_scroll).max(0.0).min(delta);
+            let into = (resting_gap - self.first_scroll).max(0.0).min(delta);
             let over = delta - into;
-            let raw = stretch_raw(self.first_scroll.max(0.0), extent, touch) + over;
+            let raw = stretch_raw((self.first_scroll - resting_gap).max(0.0), extent, touch) + over;
             self.first_scroll =
-                self.first_scroll.min(0.0) + into + stretch_displayed(raw, extent, touch);
-        } else if self.first_id == self.range_start
-            && self.bounce_at_start
+                self.first_scroll.min(resting_gap) + into + stretch_displayed(raw, extent, touch);
+        } else if self.bounce_at_start
             && fingers_down
             && touch
             && delta < 0.0
-            && self.first_scroll > 0.0
+            && was_past_start
         {
             // A finger moving back toward the content unwinds the stretch along
             // the same curve it stretched by, so the content tracks the finger;
             // only travel beyond the unwind scrolls the content again.
-            let raw = stretch_raw(self.first_scroll, extent, true) + delta;
-            if raw >= 0.0 {
-                self.first_scroll = stretch_displayed(raw, extent, true);
-            } else {
-                self.first_scroll = raw;
-            }
+            let raw = stretch_raw(self.first_scroll - resting_gap, extent, true) + delta;
+            self.first_scroll = resting_gap
+                + if raw >= 0.0 { stretch_displayed(raw, extent, true) } else { raw };
         } else {
             self.first_scroll += delta;
         }
@@ -2230,12 +2240,12 @@ impl PortalList {
 
         if self.first_id == self.range_start {
             if !self.bounce_at_start {
-                self.first_scroll = self.first_scroll.min(0.0);
+                self.first_scroll = self.first_scroll.min(resting_gap);
             }
-            if transition_to_pulldown && self.bounce_at_start && self.first_scroll > 0.0 {
+            if transition_to_pulldown && self.bounce_at_start && self.first_scroll > resting_gap {
                 self.scroll_state = ScrollState::Pulldown {
                     next_frame: cx.new_next_frame(),
-                    x0: self.first_scroll,
+                    x0: self.first_scroll - resting_gap,
                     v0: bounce_velocity,
                     clock: FrameClock::default(),
                     at_start: true,
@@ -2243,10 +2253,10 @@ impl PortalList {
                 };
             }
         }
-        if clip_top && self.first_id == self.range_start && self.first_scroll > 0.0 {
-            self.first_scroll = 0.0;
+        if clip_top && self.is_past_start() {
+            self.first_scroll = resting_gap;
         }
-        if self.at_end && delta < 0.0 {
+        if self.at_end && delta < 0.0 && !was_past_start {
             self.was_scrolling = false;
             if transition_to_pulldown
                 && self.bounce_at_end
@@ -2268,9 +2278,13 @@ impl PortalList {
             }
         }
         self.stretching = fingers_down
-            && ((self.first_id == self.range_start && self.first_scroll > 0.0)
-                || self.bounce_overshoot > 0.0);
+            && (self.is_past_start() || self.bounce_overshoot > 0.0);
         self.update_scroll_bar(cx);
+    }
+
+    /// Whether the list is pulled past its start edge, beyond where it rests.
+    fn is_past_start(&self) -> bool {
+        self.first_id == self.range_start && self.first_scroll > self.resting_gap
     }
 
     /// Returns `true` if currently at the end of the list.
@@ -2377,7 +2391,7 @@ impl PortalList {
         // when that edge doesn't bounce, pin to it rather than letting a
         // programmatic reposition conjure overscroll no gesture could create.
         self.first_scroll = if first_id == self.range_start && !self.bounce_at_start {
-            first_scroll.min(0.0)
+            first_scroll.min(self.resting_gap)
         } else {
             first_scroll
         };
@@ -3295,7 +3309,7 @@ impl Widget for PortalList {
                             aligned_top,
                             goal,
                             delta_val.abs(),
-                            self.first_id == self.range_start && self.first_scroll >= 0.0,
+                            self.first_id == self.range_start && self.first_scroll >= self.resting_gap,
                             self.at_end,
                         ),
                         // With no heights to go by, scrolling down stops once it hits the end.
@@ -3413,7 +3427,9 @@ impl Widget for PortalList {
                     let at_start_edge = *at_start;
                     if settled {
                         if at_start_edge {
-                            self.first_scroll = 0.0;
+                            self.first_scroll = self.resting_gap;
+                            // If the items all fit, the pull may have moved the end out of view.
+                            self.detect_tail_in_draw = true;
                         }
                         self.bounce_overshoot = 0.0;
                         self.stretching = false;
@@ -3421,7 +3437,7 @@ impl Widget for PortalList {
                         self.scroll_state = ScrollState::Stopped;
                     } else {
                         if at_start_edge {
-                            self.first_scroll = x.max(0.0);
+                            self.first_scroll = self.resting_gap + x.max(0.0);
                         } else {
                             self.bounce_overshoot = x.max(0.0);
                         }
@@ -3781,7 +3797,7 @@ impl Widget for PortalList {
                         self.select_scroll_state = None;
                         self.suppress_child_events = false;
                         if self.first_id == self.range_start {
-                            self.first_scroll = self.first_scroll.min(0.0);
+                            self.first_scroll = self.first_scroll.min(self.resting_gap);
                         }
                         self.area.redraw(cx);
                         return;
@@ -3839,13 +3855,10 @@ impl Widget for PortalList {
                             // Minimum release speed (px/s) below which a lift is treated as a stop,
                             // not a fling. `flick_scroll_minimum` is per-frame; ×60 → per-second.
                             let min_velocity = self.flick_scroll_minimum * PER_FRAME_TO_PER_SECOND;
-                            if self.bounce_at_start
-                                && self.first_id == self.range_start
-                                && self.first_scroll > 0.0
-                            {
+                            if self.bounce_at_start && self.is_past_start() {
                                 self.scroll_state = ScrollState::Pulldown {
                                     next_frame: cx.new_next_frame(),
-                                    x0: self.first_scroll,
+                                    x0: self.first_scroll - self.resting_gap,
                                     v0: release_velocity,
                                     clock: FrameClock::default(),
                                     at_start: true,
