@@ -648,7 +648,10 @@ impl DropDown2 {
     }
 
     fn clear_focus(&mut self, cx: &mut Cx) {
-        if cx.has_key_focus(self.draw_bg.area()) {
+        // A dropdown that was never drawn, like a hidden one, has an empty area, which matches the key focus
+        // whenever nothing has it. Clearing that would undo the key focus that another widget took in this event.
+        let area = self.draw_bg.area();
+        if !area.is_empty() && cx.has_key_focus(area) {
             cx.set_key_focus(Area::Empty);
             self.animator_play(cx, ids!(focus.off));
         }
