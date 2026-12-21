@@ -3400,6 +3400,16 @@ impl PortalList {
             .map(|item| DrawnSlot { start: item.shift, size: item.size.index(vi) })
     }
 
+    /// Returns where the item `item_id` starts, from the start of the viewport like [`Self::drawn_slot()`],
+    /// even if it isn't on screen: it's negative for an item before the viewport.
+    ///
+    /// Items that haven't been drawn yet count with the average size of the ones that have,
+    /// so it's an estimate when such items are between the viewport and this one.
+    /// Returns `None` before the first draw.
+    pub fn item_start(&self, item_id: usize) -> Option<f64> {
+        self.item_top_from_height_tree(item_id)
+    }
+
     /// Returns the "start" position of the item with the given `entry_id`.
     pub fn position_of_item(&self, cx: &Cx, entry_id: usize) -> Option<f64> {
         const ZEROED: Rect = Rect {
@@ -5542,6 +5552,11 @@ impl PortalListRef {
     /// See [`PortalList::drawn_slot()`].
     pub fn drawn_slot(&self, item_id: usize) -> Option<DrawnSlot> {
         self.borrow()?.drawn_slot(item_id)
+    }
+
+    /// See [`PortalList::item_start()`].
+    pub fn item_start(&self, item_id: usize) -> Option<f64> {
+        self.borrow()?.item_start(item_id)
     }
 
     pub fn items_with_actions(&self, actions: &Actions) -> ItemsWithActions {
