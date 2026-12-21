@@ -2302,6 +2302,16 @@ impl PortalList {
         Some((end - self.viewport_size(cx)).max(0.0))
     }
 
+    /// Returns where the item `item_id` starts, from the start of the viewport like [`Self::drawn_slot()`],
+    /// even if it isn't on screen: it's negative for an item before the viewport.
+    ///
+    /// Items that haven't been drawn yet count with the average size of the ones that have,
+    /// so it's an estimate when such items are between the viewport and this one.
+    /// Returns `None` before the first draw.
+    pub fn item_start(&self, item_id: usize) -> Option<f64> {
+        self.item_top_from_height_tree(item_id)
+    }
+
     /// Whether the items don't all fit in the viewport, so the list has somewhere to scroll.
     pub fn is_scrollable(&self) -> bool {
         let is_at_start = self.first_id <= self.range_start && self.first_scroll > -0.5;
@@ -4027,6 +4037,11 @@ impl PortalListRef {
     /// See [`PortalList::distance_to_end()`].
     pub fn distance_to_end(&self, cx: &Cx) -> Option<f64> {
         self.borrow()?.distance_to_end(cx)
+    }
+
+    /// See [`PortalList::item_start()`].
+    pub fn item_start(&self, item_id: usize) -> Option<f64> {
+        self.borrow()?.item_start(item_id)
     }
 
     /// See [`PortalList::visible_items()`].
