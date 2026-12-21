@@ -392,6 +392,23 @@ impl PlistValues {
                 <true/>
                 <key>MinimumOSVersion</key>
                 <string>15.0</string>
+                <key>UIApplicationSceneManifest</key>
+                <dict>
+                    <key>UIApplicationSupportsMultipleScenes</key>
+                    <false/>
+                    <key>UISceneConfigurations</key>
+                    <dict>
+                        <key>UIWindowSceneSessionRoleApplication</key>
+                        <array>
+                            <dict>
+                                <key>UISceneConfigurationName</key>
+                                <string>Default Configuration</string>
+                                <key>UISceneDelegateClassName</key>
+                                <string>MakepadSceneDelegate</string>
+                            </dict>
+                        </array>
+                    </dict>
+                </dict>
                 <key>UIApplicationSupportsIndirectInputEvents</key>
                 <true/>
                 <key>UIDeviceFamily</key>
@@ -490,6 +507,23 @@ impl PlistValues {
             <true/>
             <key>MinimumOSVersion</key>
             <string>15.0</string>
+            <key>UIApplicationSceneManifest</key>
+            <dict>
+            <key>UIApplicationSupportsMultipleScenes</key>
+            <false/>
+            <key>UISceneConfigurations</key>
+            <dict>
+            <key>UIWindowSceneSessionRoleApplication</key>
+            <array>
+            <dict>
+            <key>UISceneConfigurationName</key>
+            <string>Default Configuration</string>
+            <key>UISceneDelegateClassName</key>
+            <string>MakepadSceneDelegate</string>
+            </dict>
+            </array>
+            </dict>
+            </dict>
             <key>UIDeviceFamily</key>
             <array>
             <integer>3</integer>

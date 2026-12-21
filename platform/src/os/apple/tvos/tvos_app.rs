@@ -57,6 +57,7 @@ pub struct TvosTimer {
 
 pub struct TvosClasses {
     pub app_delegate: *const Class,
+    pub scene_delegate: *const Class,
     pub mtk_view: *const Class,
     pub mtk_view_delegate: *const Class,
     // pub textfield_delegate: *const Class,
@@ -66,6 +67,7 @@ impl TvosClasses {
     pub fn new() -> Self {
         Self {
             app_delegate: define_tvos_app_delegate(),
+            scene_delegate: define_tvos_scene_delegate(),
             mtk_view: define_mtk_view(),
             mtk_view_delegate: define_mtk_view_delegate(),
             //textfield_delegate: define_textfield_delegate(),
@@ -84,6 +86,10 @@ pub struct TvosApp {
     metal_device: ObjcId,
     first_draw: bool,
     pub mtk_view: Option<ObjcId>,
+    view_controller: Option<ObjcId>,
+    /// The scene that holds our window, while one is connected.
+    scene: Option<ObjcId>,
+    window: Option<ObjcId>,
     // pub textfield: Option<ObjcId>,
     event_callback: Option<Box<dyn FnMut(TvosEvent) -> EventFlow>>,
     event_flow: EventFlow,
@@ -103,6 +109,9 @@ impl TvosApp {
                 metal_device,
                 first_draw: true,
                 mtk_view: None,
+                view_controller: None,
+                scene: None,
+                window: None,
                 time_start: Instant::now(),
                 timer_delegate_instance: msg_send![get_tvos_class_global().timer_delegate, new],
                 timers: Vec::new(),
@@ -112,13 +121,11 @@ impl TvosApp {
         }
     }
 
+    /// Creates our view, which [`TvosApp::connect_scene`] then puts in a window.
     pub fn did_finish_launching_with_options(&mut self) {
         unsafe {
             let main_screen: ObjcId = msg_send![class!(UIScreen), mainScreen];
             let screen_rect: NSRect = msg_send![main_screen, bounds];
-
-            let window_obj: ObjcId = msg_send![class!(UIWindow), alloc];
-            let window_obj: ObjcId = msg_send![window_obj, initWithFrame: screen_rect];
 
             let mtk_view_obj: ObjcId = msg_send![get_tvos_class_global().mtk_view, alloc];
             let mtk_view_obj: ObjcId = msg_send![mtk_view_obj, initWithFrame: screen_rect];
@@ -161,17 +168,53 @@ impl TvosApp {
             let () = msg_send![notification_center, addObserver: textfield_dlg selector: sel!(keyboardDidHide:) name: UIKeyboardDidHideNotification object: nil];
             let () = msg_send![notification_center, addObserver: textfield_dlg selector: sel!(keyboardWillHide:) name: UIKeyboardWillHideNotification object: nil];
             */
-            let () = msg_send![window_obj, addSubview: mtk_view_obj];
-
-            let () = msg_send![window_obj, setRootViewController: view_ctrl_obj];
-
-            //let () = msg_send![view_ctrl_obj, beginAppearanceTransition: true animated: false];
-            //let () = msg_send![view_ctrl_obj, endAppearanceTransition];
-
-            let () = msg_send![window_obj, makeKeyAndVisible];
 
             //self.textfield = Some(textfield);
+            self.view_controller = Some(view_ctrl_obj);
             self.mtk_view = Some(mtk_view_obj);
+        }
+    }
+
+    /// Shows our view in a new window in the given scene.
+    pub fn connect_scene(scene: ObjcId) {
+        let view_controller = {
+            let mut app = get_tvos_app_global();
+            // We only have a view for one window, so any other scene stays empty.
+            if app.scene.is_some() {
+                return;
+            }
+            let Some(view_controller) = app.view_controller else {
+                return;
+            };
+            app.scene = Some(scene);
+            view_controller
+        };
+        // UIKit can call back into us from here, so this is outside of the borrow.
+        let window = unsafe {
+            let window: ObjcId = msg_send![class!(UIWindow), alloc];
+            let window: ObjcId = msg_send![window, initWithWindowScene: scene];
+            let () = msg_send![window, setRootViewController: view_controller];
+            let () = msg_send![window, makeKeyAndVisible];
+            window
+        };
+        get_tvos_app_global().window = Some(window);
+    }
+
+    /// Lets go of the given scene's window, but keeps our view for the next scene.
+    pub fn disconnect_scene(scene: ObjcId) {
+        let window = {
+            let mut app = get_tvos_app_global();
+            if app.scene != Some(scene) {
+                return;
+            }
+            app.scene = None;
+            app.window.take()
+        };
+        if let Some(window) = window {
+            unsafe {
+                let () = msg_send![window, setRootViewController: nil];
+                let () = msg_send![window, release];
+            }
         }
     }
 

@@ -151,6 +151,7 @@ pub struct IosTimer {
 
 pub struct IosClasses {
     pub app_delegate: *const Class,
+    pub scene_delegate: *const Class,
     pub view_controller: *const Class,
     pub mtk_view: *const Class,
     pub mtk_view_delegate: *const Class,
@@ -167,6 +168,7 @@ impl IosClasses {
     pub fn new() -> Self {
         Self {
             app_delegate: define_ios_app_delegate(),
+            scene_delegate: define_ios_scene_delegate(),
             view_controller: define_makepad_view_controller(),
             mtk_view: define_mtk_view(),
             mtk_view_delegate: define_mtk_view_delegate(),
@@ -231,6 +233,8 @@ pub struct IosApp {
     last_keyboard_config: Option<crate::ime::TextInputConfig>,
     /// Root view controller for status bar / home indicator control
     pub view_controller: Option<ObjcId>,
+    /// The scene that holds our window, while one is connected.
+    scene: Option<ObjcId>,
     window: Option<ObjcId>,
     native_appearance: NativeAppearance,
     /// Native camera preview layers keyed by video_id.
@@ -299,6 +303,14 @@ unsafe fn set_keyboard_appearance(text_view: ObjcId, appearance: NativeAppearanc
     let () = msg_send![text_view, setKeyboardAppearance: keyboard_appearance];
 }
 
+fn user_interface_style(appearance: NativeAppearance) -> i64 {
+    match appearance {
+        NativeAppearance::System => UI_USER_INTERFACE_STYLE_UNSPECIFIED,
+        NativeAppearance::Light => UI_USER_INTERFACE_STYLE_LIGHT,
+        NativeAppearance::Dark => UI_USER_INTERFACE_STYLE_DARK,
+    }
+}
+
 impl IosApp {
     pub fn new(
         metal_device: ObjcId,
@@ -334,6 +346,7 @@ impl IosApp {
                 physical_keyboard_connected,
                 last_keyboard_config: None,
                 view_controller: None,
+                scene: None,
                 window: None,
                 native_appearance: NativeAppearance::System,
                 camera_preview_layers: HashMap::new(),
@@ -345,13 +358,11 @@ impl IosApp {
         }
     }
 
+    /// Creates our views, which [`IosApp::connect_scene`] then puts in a window.
     pub fn did_finish_launching_with_options(&mut self) {
         unsafe {
             let main_screen: ObjcId = msg_send![class!(UIScreen), mainScreen];
             let screen_rect: NSRect = msg_send![main_screen, bounds];
-
-            let window_obj: ObjcId = msg_send![class!(UIWindow), alloc];
-            let window_obj: ObjcId = msg_send![window_obj, initWithFrame: screen_rect];
 
             let mtk_view_obj: ObjcId = msg_send![get_ios_class_global().mtk_view, alloc];
             let mtk_view_obj: ObjcId = msg_send![mtk_view_obj, initWithFrame: screen_rect];
@@ -545,13 +556,7 @@ impl IosApp {
             // Store the delegate for cleanup
             self.keyboard_observer_delegate = Some(textfield_dlg);
 
-            // Don't manually addSubview — setRootViewController manages the
-            // view controller's view in the window hierarchy, which is required
-            // for proper safe area inset propagation on device rotation.
-            let () = msg_send![window_obj, setRootViewController: view_ctrl_obj];
             self.view_controller = Some(view_ctrl_obj);
-            let () = msg_send![window_obj, makeKeyAndVisible];
-            self.window = Some(window_obj);
 
             // Initialize UIEditMenuInteraction for clipboard actions (iOS 16+)
             let edit_menu_cls: ObjcId = makepad_objc_sys::runtime::objc_getClass(
@@ -574,6 +579,58 @@ impl IosApp {
 
             self.makepad_text_view = Some(makepad_text_view);
             self.mtk_view = Some(mtk_view_obj);
+        }
+    }
+
+    /// Shows our views in a new window in the given scene.
+    pub fn connect_scene(scene: ObjcId) {
+        // We only have views for one window, so any other scene stays empty.
+        let Some((view_controller, native_appearance)) = with_ios_app(|app| {
+            if app.scene.is_some() {
+                return None;
+            }
+            let view_controller = app.view_controller?;
+            app.scene = Some(scene);
+            Some((view_controller, app.native_appearance))
+        }) else {
+            return;
+        };
+        // UIKit can call back into us from here, so this is outside of the borrow.
+        let window = unsafe {
+            let window: ObjcId = msg_send![class!(UIWindow), alloc];
+            let window: ObjcId = msg_send![window, initWithWindowScene: scene];
+            let () = msg_send![window, setOverrideUserInterfaceStyle: user_interface_style(native_appearance)];
+            // Don't manually addSubview — setRootViewController manages the
+            // view controller's view in the window hierarchy, which is required
+            // for proper safe area inset propagation on device rotation.
+            let () = msg_send![window, setRootViewController: view_controller];
+            let () = msg_send![window, makeKeyAndVisible];
+            window
+        };
+        with_ios_app(|app| app.window = Some(window));
+    }
+
+    /// Lets go of the given scene's window, but keeps our views for the next scene.
+    pub fn disconnect_scene(scene: ObjcId) {
+        let window = with_ios_app(|app| {
+            if app.scene != Some(scene) {
+                return None;
+            }
+            app.scene = None;
+            app.window.take()
+        });
+        if let Some(window) = window {
+            unsafe {
+                let () = msg_send![window, setRootViewController: nil];
+                let () = msg_send![window, release];
+            }
+        }
+    }
+
+    /// Delivers a lifecycle event of the given scene, if that's the one that holds our window.
+    pub fn do_scene_callback(scene: ObjcId, event: IosEvent) {
+        if with_ios_app(|app| app.scene == Some(scene)) {
+            Self::do_callback(event);
         }
     }
 
@@ -1547,14 +1604,9 @@ impl IosApp {
             return;
         };
 
-        let style = match appearance {
-            NativeAppearance::System => UI_USER_INTERFACE_STYLE_UNSPECIFIED,
-            NativeAppearance::Light => UI_USER_INTERFACE_STYLE_LIGHT,
-            NativeAppearance::Dark => UI_USER_INTERFACE_STYLE_DARK,
-        };
         unsafe {
             if let Some(window) = window {
-                let () = msg_send![window, setOverrideUserInterfaceStyle: style];
+                let () = msg_send![window, setOverrideUserInterfaceStyle: user_interface_style(appearance)];
             }
             if let Some(text_view) = text_view {
                 set_keyboard_appearance(text_view, appearance);

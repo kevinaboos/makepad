@@ -6,6 +6,7 @@ use crate::{
         //apple::apple_util::nsstring_to_string,
         apple::apple_sys::*,
         apple::tvos_app::get_tvos_app_global,
+        apple::tvos_app::get_tvos_class_global,
         apple::tvos_app::TvosApp,
     },
 };
@@ -24,15 +25,70 @@ pub fn define_tvos_app_delegate() -> *const Class {
         YES
     }
 
+    // UIKit asks for this whenever it connects a scene, and it opts us in to scenes by itself,
+    // so an app whose Info.plist has no scene manifest still gets a window.
+    extern "C" fn configuration_for_connecting_scene_session(
+        _: &Object,
+        _: Sel,
+        _: ObjcId,
+        session: ObjcId,
+        _: ObjcId,
+    ) -> ObjcId {
+        unsafe {
+            let configuration: ObjcId = msg_send![session, configuration];
+            let role: ObjcId = msg_send![session, role];
+            let is_app_window: BOOL = msg_send![role, isEqualToString: UIWindowSceneSessionRoleApplication];
+            if is_app_window == YES {
+                let () = msg_send![configuration, setDelegateClass: get_tvos_class_global().scene_delegate];
+            }
+            configuration
+        }
+    }
+
     unsafe {
         decl.add_method(
             sel!(application: didFinishLaunchingWithOptions:),
             did_finish_launching_with_options
                 as extern "C" fn(&Object, Sel, ObjcId, ObjcId) -> BOOL,
         );
+        decl.add_method(
+            sel!(application: configurationForConnectingSceneSession: options:),
+            configuration_for_connecting_scene_session
+                as extern "C" fn(&Object, Sel, ObjcId, ObjcId, ObjcId) -> ObjcId,
+        );
     }
 
     return decl.register();
+}
+
+/// The delegate of the scene that holds our window. cargo-makepad's Info.plist names this class,
+/// and tvOS remembers the name between launches, so it has to stay the same.
+pub fn define_tvos_scene_delegate() -> *const Class {
+    let mut decl = ClassDecl::new("MakepadSceneDelegate", class!(NSObject)).unwrap();
+
+    extern "C" fn scene_will_connect(_: &Object, _: Sel, scene: ObjcId, _: ObjcId, _: ObjcId) {
+        TvosApp::connect_scene(scene);
+    }
+
+    extern "C" fn scene_did_disconnect(_: &Object, _: Sel, scene: ObjcId) {
+        TvosApp::disconnect_scene(scene);
+    }
+
+    unsafe {
+        decl.add_method(
+            sel!(scene: willConnectToSession: options:),
+            scene_will_connect as extern "C" fn(&Object, Sel, ObjcId, ObjcId, ObjcId),
+        );
+        decl.add_method(
+            sel!(sceneDidDisconnect:),
+            scene_did_disconnect as extern "C" fn(&Object, Sel, ObjcId),
+        );
+        if let Some(protocol) = Protocol::get("UIWindowSceneDelegate") {
+            decl.add_protocol(protocol);
+        }
+    }
+
+    decl.register()
 }
 
 pub fn define_mtk_view() -> *const Class {
