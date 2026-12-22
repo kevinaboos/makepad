@@ -654,7 +654,11 @@ class MakepadSurface
             MakepadNative.surfaceOnKeyUp(keyCode, metaState);
         }
 
-        if (event.getAction() == KeyEvent.ACTION_UP || event.getAction() == KeyEvent.ACTION_MULTIPLE) {
+        // Like Android's own text fields, we insert a key's character when it's pressed, not released.
+        // If the keyboard app inserts it for a physical key, we don't get that press, only its release.
+        // Return isn't a character here, since its key event already submits or inserts a newline.
+        boolean isReturn = keyCode == KeyEvent.KEYCODE_ENTER || keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER;
+        if (event.getAction() != KeyEvent.ACTION_UP && !isReturn) {
             int character = event.getUnicodeChar();
             if (character == 0) {
                 String characters = event.getCharacters();
