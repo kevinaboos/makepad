@@ -505,6 +505,8 @@ Manifest entries from dependencies:\n\
     bind-service-actions = [\"org.example.BIND\"]\n\
     query-intent-actions = [\"org.example.REGISTER\"]\n\
     query-packages = [\"org.example.app\"]\n\
+    deep-links = [\"myapp:\", \"https://example.org/share\"]\n\
+    app-links = [\"https://example.org/app\"]\n\
   The toolkit-components roles are makepad's components. intent-receiver,\n\
   intent-activity, keep-alive-service and job-service are unexported, so only\n\
   the app itself reaches them. exported-intent-receiver is a receiver other\n\
@@ -520,7 +522,13 @@ Manifest entries from dependencies:\n\
   intents to the Rust handlers registered with makepad-android-state, and keep\n\
   the app running for their work through keep-alive-service, so ask for it\n\
   too. query-intent-actions and query-packages go into a new <queries>, which\n\
-  makes the apps with those actions or packages visible to the app. Entries\n\
+  makes the apps with those actions or packages visible to the app.\n\
+  deep-links and app-links are URLs that open in the app: a scheme, or a\n\
+  scheme and host (`*.` for subdomains), with an optional path prefix. Each\n\
+  gets an ACTION_VIEW intent filter on the activity that the launcher starts,\n\
+  which passes those intents to the Rust handler registered for\n\
+  android.intent.action.VIEW. app-links are web addresses that Android\n\
+  verifies against the host's assetlinks.json (android:autoVerify). Entries\n\
   the manifest already declares are kept as they are.\n\
 \n\
 build-aab signing options (defaults: bundled debug.keystore — Play Store will reject):\n\

@@ -7,14 +7,19 @@ use std::collections::{BTreeMap, BTreeSet};
 const METADATA_TABLE: &str = "android-manifest";
 
 /// The keys of `METADATA_TABLE`, each a list of strings.
-const METADATA_KEYS: [&str; 6] = [
+const METADATA_KEYS: [&str; 8] = [
     "uses-permissions",
     "toolkit-components",
     "exported-receiver-actions",
     "bind-service-actions",
     "query-intent-actions",
     "query-packages",
+    "deep-links",
+    "app-links",
 ];
+
+/// The keys whose entries are URL patterns rather than names.
+const LINK_KEYS: [&str; 2] = ["deep-links", "app-links"];
 
 /// The elements whose `android:name` is a class Android instantiates.
 const COMPONENT_ELEMENTS: [&str; 6] = [
@@ -123,6 +128,97 @@ pub struct ManifestRequest {
     filter_actions: BTreeMap<&'static str, Vec<String>>,
     query_intent_actions: Vec<String>,
     query_packages: Vec<String>,
+    /// The URLs whose `ACTION_VIEW` intents the app's main activity takes, verified (App Links)
+    /// or not.
+    links: Vec<Link>,
+}
+
+/// A URL pattern that the app's main activity takes `ACTION_VIEW` intents for: a scheme, or a
+/// scheme and host, with an optional path prefix. Each gets an intent filter of its own, since one
+/// filter's `<data>` elements would combine into more URLs than were asked for.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Link {
+    scheme: String,
+    host: Option<String>,
+    path_prefix: Option<String>,
+    /// Whether Android verifies the host against its `assetlinks.json` (`android:autoVerify`).
+    is_verified: bool,
+}
+
+impl Link {
+    /// Parses `pattern` from `key`, e.g. `myapp:`, `https://example.org` or
+    /// `https://*.example.org/share`.
+    fn parse(pattern: &str, key: &str) -> Result<Self, String> {
+        let is_verified = key == "app-links";
+        let invalid = |why: &str| format!("`{pattern}` under `{key}` {why}");
+        let (scheme, rest) = pattern
+            .split_once(':')
+            .ok_or_else(|| invalid("has no scheme, like `myapp:` or `https://example.org`"))?;
+        let is_valid_scheme = scheme.len() > 1
+            && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+            && scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+        if !is_valid_scheme {
+            return Err(invalid("has an invalid scheme"));
+        }
+        // Android matches schemes and hosts in lowercase only.
+        let scheme = scheme.to_ascii_lowercase();
+        let (host, path_prefix) = match rest.strip_prefix("//") {
+            None if rest.is_empty() => (None, None),
+            None => return Err(invalid("has more than a scheme, but no `//` before its host")),
+            Some(authority_and_path) => {
+                let (host, path) = match authority_and_path.find('/') {
+                    Some(slash) => authority_and_path.split_at(slash),
+                    None => (authority_and_path, ""),
+                };
+                let host_name = host.strip_prefix("*.").unwrap_or(host);
+                let is_valid_host = !host_name.is_empty()
+                    && host_name.split('.').all(|label| {
+                        !label.is_empty()
+                            && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+                    });
+                if !is_valid_host {
+                    return Err(invalid("has an invalid host (no port, user or IP address)"));
+                }
+                let is_valid_path = path.chars().all(|c| {
+                    c.is_ascii_graphic() && !matches!(c, '"' | '\'' | '<' | '>' | '&' | '?' | '#' | '*')
+                });
+                if !is_valid_path {
+                    return Err(invalid("has a path with characters a path prefix can't have"));
+                }
+                let path_prefix = (!path.is_empty() && path != "/").then(|| path.to_string());
+                (Some(host.to_ascii_lowercase()), path_prefix)
+            }
+        };
+        let is_web = matches!(scheme.as_str(), "http" | "https");
+        if is_web && host.is_none() {
+            return Err(invalid("would take every web link: give it a host"));
+        }
+        if is_verified && !is_web {
+            return Err(invalid("isn't a web address, which only `deep-links` takes"));
+        }
+        Ok(Self { scheme, host, path_prefix, is_verified })
+    }
+
+    /// Its intent filter, each line nested one more `unit` deep.
+    fn build_intent_filter_lines(&self, unit: &str) -> Vec<String> {
+        let auto_verify = if self.is_verified { r#" android:autoVerify="true""# } else { "" };
+        let mut data = format!(r#"<data android:scheme="{}""#, self.scheme);
+        if let Some(host) = &self.host {
+            data.push_str(&format!(r#" android:host="{host}""#));
+        }
+        if let Some(path_prefix) = &self.path_prefix {
+            data.push_str(&format!(r#" android:pathPrefix="{path_prefix}""#));
+        }
+        data.push_str(" />");
+        vec![
+            format!("<intent-filter{auto_verify}>"),
+            format!(r#"{unit}<action android:name="android.intent.action.VIEW" />"#),
+            format!(r#"{unit}<category android:name="android.intent.category.DEFAULT" />"#),
+            format!(r#"{unit}<category android:name="android.intent.category.BROWSABLE" />"#),
+            format!("{unit}{data}"),
+            "</intent-filter>".to_string(),
+        ]
+    }
 }
 
 impl ManifestRequest {
@@ -147,7 +243,7 @@ pub fn collect_manifest_requests(
             continue;
         };
         for (key, list) in METADATA_KEYS.iter().zip(&lists) {
-            if *key == "toolkit-components" {
+            if *key == "toolkit-components" || LINK_KEYS.contains(key) {
                 continue;
             }
             if let Some(name) = list.iter().find(|name| !is_plain_name(name)) {
@@ -157,8 +253,15 @@ pub fn collect_manifest_requests(
                 ));
             }
         }
-        let [uses_permissions, roles, exported_receiver_actions, bind_service_actions, query_intent_actions, query_packages] =
+        let [uses_permissions, roles, exported_receiver_actions, bind_service_actions, query_intent_actions, query_packages, deep_links, app_links] =
             lists;
+        let links = [("deep-links", deep_links), ("app-links", app_links)]
+            .into_iter()
+            .flat_map(|(key, patterns)| patterns.into_iter().map(move |pattern| (key, pattern)))
+            .map(|(key, pattern)| {
+                Link::parse(&pattern, key).map_err(|why| format!("`{}`'s [package.metadata.{METADATA_TABLE}]: {why}", package.name))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         let toolkit_components = roles
             .iter()
             .map(|role| {
@@ -188,6 +291,7 @@ pub fn collect_manifest_requests(
             || !filter_actions.is_empty()
             || !query_intent_actions.is_empty()
             || !query_packages.is_empty()
+            || !links.is_empty()
         {
             requests.push(ManifestRequest {
                 package: package.name,
@@ -196,6 +300,7 @@ pub fn collect_manifest_requests(
                 filter_actions,
                 query_intent_actions,
                 query_packages,
+                links,
             });
         }
     }
@@ -319,10 +424,24 @@ pub fn merge_manifest_requests(
         }
     }
 
+    // The URLs that the main activity doesn't take yet, and who asked for each.
+    let main_activity = find_main_activity(&tags);
+    let declared_links = main_activity.map(|start| get_declared_links(&tags, start)).unwrap_or_default();
+    let mut links = BTreeMap::<&Link, BTreeSet<&str>>::new();
+    for request in requests {
+        for link in &request.links {
+            let key = (link.scheme.as_str(), link.host.as_deref(), link.path_prefix.as_deref());
+            if !declared_links.contains(&key) {
+                links.entry(link).or_default().insert(request.package.as_str());
+            }
+        }
+    }
+
     let asking: BTreeSet<&str> = requests.iter().map(|request| request.package.as_str()).collect();
     let added = [
         (permissions.len(), "permission"),
         (components.len(), "component"),
+        (links.len(), "deep link"),
         (query_actions.len(), "queried intent"),
         (query_packages.len(), "queried package"),
     ];
@@ -384,6 +503,32 @@ pub fn merge_manifest_requests(
             insert_lines(&mut merged, end.start, nesting, &lines);
         }
     }
+    // The deep links' intent filters go at the end of the main activity, which comes before the
+    // components' spot and after that of the queries and permissions.
+    if !links.is_empty() {
+        let packages: BTreeSet<&str> = links.values().flatten().copied().collect();
+        let listing = packages.iter().map(|package| format!("`{package}`")).collect::<Vec<_>>().join(", ");
+        let Some(activity) = main_activity else {
+            return Err(format!(
+                "the Android manifest has no activity that the launcher starts, so cargo-makepad can't add the deep links of {listing}"
+            ));
+        };
+        let activity_end = tags[activity + 1..]
+            .iter()
+            .find(|tag| tag.is_end && tag.name == "activity")
+            .filter(|_| !tags[activity].is_empty);
+        let Some(activity_end) = activity_end else {
+            return Err(format!(
+                "the Android manifest's main activity has no end tag, so cargo-makepad can't add the deep links of {listing}"
+            ));
+        };
+        let mut lines = vec![build_added_by_comment(&packages)];
+        for link in links.keys() {
+            lines.extend(link.build_intent_filter_lines(unit));
+        }
+        added_for.extend(packages);
+        insert_lines(&mut merged, activity_end.start, unit, &lines);
+    }
     // A manifest may have several `<queries>`, so ours is a new one. It goes in right before
     // `<application>`, and the permissions then go in before it.
     if !query_actions.is_empty() || !query_packages.is_empty() {
@@ -418,6 +563,58 @@ pub fn merge_manifest_requests(
 
     print_merge_summary("Android manifest", &added, &added_for, &asking);
     Ok(merged)
+}
+
+/// The index in `tags` of the start tag of the activity that the launcher starts: the first one
+/// with an intent filter for `android.intent.action.MAIN`.
+fn find_main_activity(tags: &[Tag<'_>]) -> Option<usize> {
+    let mut activity = None;
+    for (index, tag) in tags.iter().enumerate() {
+        match (tag.name, tag.is_end) {
+            ("activity", false) if !tag.is_empty => activity = Some(index),
+            ("activity", true) => activity = None,
+            ("action", false) if tag.get_attribute("android:name") == Some("android.intent.action.MAIN") => {
+                if activity.is_some() {
+                    return activity;
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The scheme, host and path prefix of each `<data>` in the `ACTION_VIEW` intent filters of the
+/// activity that starts at `tags[start]`, in lowercase as Android matches them.
+fn get_declared_links<'a>(tags: &[Tag<'a>], start: usize) -> BTreeSet<(&'a str, Option<&'a str>, Option<&'a str>)> {
+    let mut declared = BTreeSet::new();
+    let mut filter_data = Vec::new();
+    let mut is_view_filter = false;
+    for tag in tags[start + 1..].iter().take_while(|tag| !(tag.is_end && tag.name == "activity")) {
+        match (tag.name, tag.is_end) {
+            ("intent-filter", false) => {
+                filter_data.clear();
+                is_view_filter = false;
+            }
+            ("action", false) => {
+                is_view_filter |= tag.get_attribute("android:name") == Some("android.intent.action.VIEW");
+            }
+            ("data", false) => filter_data.push(tag),
+            ("intent-filter", true) if is_view_filter => {
+                for data in filter_data.drain(..) {
+                    if let Some(scheme) = data.get_attribute("android:scheme") {
+                        declared.insert((
+                            scheme,
+                            data.get_attribute("android:host"),
+                            data.get_attribute("android:pathPrefix"),
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    declared
 }
 
 /// `component`'s element, on one line or, with an intent filter of `actions`, on several, each

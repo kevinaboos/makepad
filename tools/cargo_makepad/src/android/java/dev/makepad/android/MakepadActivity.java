@@ -1581,6 +1581,10 @@ public class MakepadActivity
 
         MakepadNative.onProcessStart(getApplicationContext());
         MakepadNative.activityOnCreate(this);
+        // A restored activity's intent was already passed on when it first started.
+        if (savedInstanceState == null) {
+            dispatchIntent(getIntent());
+        }
         registerPhysicalKeyboardListener();
 
         // If the manifest opts in, API 33+ sends Back here instead of to onBackPressed(). On 34+ we also
@@ -1848,6 +1852,22 @@ public class MakepadActivity
         super.onNewIntent(intent);
         setIntent(intent);
         restoreSurfaceViewForWarmResumeIfNeeded();
+        dispatchIntent(intent);
+    }
+
+    /**
+     * Passes an intent that came to this activity, e.g. a URL the user opened in the app, to the Rust
+     * handler registered for its action. A launch from the launcher or from Recents carries nothing.
+     */
+    private static void dispatchIntent(Intent intent) {
+        if (intent == null || intent.getAction() == null || Intent.ACTION_MAIN.equals(intent.getAction())) {
+            return;
+        }
+        // Recents replays the intent that first started the activity.
+        if ((intent.getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) {
+            return;
+        }
+        MakepadNative.onIntent(intent, MakepadBackground.SOURCE_ACTIVITY, 0);
     }
 
     @Override
