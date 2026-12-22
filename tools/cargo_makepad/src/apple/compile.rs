@@ -875,20 +875,14 @@ pub fn build(
             args_out.push("build-std=std".to_string());
         }
     };
-    if link_args.iter().all(Vec::is_empty) {
+    if config.extensions.is_empty() && link_args.iter().all(Vec::is_empty) {
         let mut args_out = cargo_args("build");
         args_out.extend(args.iter().cloned());
-        // Without extensions this is the plain build it always was.
-        if !config.extensions.is_empty() {
-            for bin in &bins {
-                args_out.push("--bin".to_string());
-                args_out.push(bin.to_string());
-            }
-        }
         build_std(&mut args_out);
         let args_out: Vec<&str> = args_out.iter().map(String::as_str).collect();
         shell_env(&rust_env, &cwd, "rustup", &args_out)?;
     } else {
+        // One binary at a time, since each one can need several GB of memory with `lto = "fat"`.
         for (bin, link_args) in bins.iter().zip(&link_args) {
             let mut args_out = cargo_args("rustc");
             args_out.extend(without_bin_selection(args));
