@@ -2,6 +2,7 @@
 
 use super::AppleOs;
 use super::super::compile::PlistValues;
+use super::super::sdk::BuildTools;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -66,6 +67,14 @@ fn generated(os: AppleOs) -> String {
         name: "Plist Test".into(),
         executable: "plist-test".into(),
         version: "1.2.3".into(),
+        build_tools: BuildTools {
+            platform: "iPhoneOS",
+            sdk: "iphoneos",
+            sdk_version: "27.2".into(),
+            sdk_build: "24B8118".into(),
+            xcode: "2720".into(),
+            xcode_build: "27B52".into(),
+        },
     }.to_plist_file(os)
 }
 

@@ -6,7 +6,7 @@ use super::compile::ProvisionData;
 use super::entitlements::{profile_covers_bundle, Requested};
 use super::info_plist::{self, platform_key, InfoPlist, PackageMetadata};
 use super::plist::Plist;
-use super::{AppleOs, AppleTarget};
+use super::AppleOs;
 use crate::makepad_shell::*;
 use crate::utils::is_plain_name;
 use makepad_micro_serde::JsonValue;
@@ -233,16 +233,14 @@ impl Extension {
     }
 
     /// Writes the extension's bundle into `app_dir`, with the executable built at `src_bin`.
-    /// Its versions, minimum OS and device families are the app's, from `app_plist`.
+    /// Its versions, build tools, minimum OS and device families are the app's, from `app_plist`.
     pub(super) fn bundle(
         &self,
         app_dir: &Path,
         app_bundle_id: &str,
         app_plist: &Plist,
-        target: AppleTarget,
         src_bin: &Path,
     ) -> Result<PathBuf, String> {
-        let (platform, platform_name) = target.platform_names();
         let string = |value: &str| Plist::String(value.to_string());
         let mut entries = vec![
             ("CFBundleDevelopmentRegion".to_string(), string("en")),
@@ -252,19 +250,17 @@ impl Extension {
             ("CFBundleInfoDictionaryVersion".to_string(), string("6.0")),
             ("CFBundleName".to_string(), string(&self.name)),
             ("CFBundlePackageType".to_string(), string("XPC!")),
-            ("CFBundleSupportedPlatforms".to_string(), Plist::Array(vec![string(platform)])),
         ];
         // The App Store wants the app's versions in its extensions, and a matching toolchain.
         for (key, value) in app_plist.as_dict().unwrap_or_default() {
             let copy = matches!(
                 key.as_str(),
-                "CFBundleShortVersionString" | "CFBundleVersion" | "MinimumOSVersion" | "UIDeviceFamily"
-            ) || (key.starts_with("DT") && key != "DTPlatformName");
+                "CFBundleShortVersionString" | "CFBundleSupportedPlatforms" | "CFBundleVersion" | "MinimumOSVersion" | "UIDeviceFamily"
+            ) || key.starts_with("DT");
             if copy {
                 entries.push((key.clone(), value.clone()));
             }
         }
-        entries.push(("DTPlatformName".to_string(), string(platform_name)));
         entries.push((
             "NSExtension".to_string(),
             Plist::Dict(vec![

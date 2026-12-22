@@ -1,6 +1,7 @@
 use crate::apple::entitlements;
 use crate::apple::extensions::{select_profile, BundleConfig};
 use crate::apple::plist::{self, Plist};
+use crate::apple::sdk::BuildTools;
 use crate::apple::{AppleOs, AppleTarget};
 use crate::font_assets::{is_font_path, remove_existing_fonts, FontAssetManifest, FontPackage};
 use crate::makepad_network::digest::Sha1;
@@ -32,6 +33,7 @@ pub struct PlistValues {
     pub name: String,
     pub executable: String,
     pub version: String,
+    pub build_tools: BuildTools,
 }
 
 pub struct ParsedProfiles {
@@ -363,26 +365,7 @@ impl PlistValues {
                 <string>AppIcon</string>
                 <key>UILaunchStoryboardName</key>
                 <string></string>
-                <key>CFBundleSupportedPlatforms</key>
-                <array>
-                    <string>iPhoneOS</string>
-                </array>
-                <key>DTCompiler</key>
-                <string>com.apple.compilers.llvm.clang.1_0</string>
-                <key>DTPlatformBuild</key>
-                <string>22A3362</string>
-                <key>DTPlatformName</key>
-                <string>iphoneos</string>
-                <key>DTPlatformVersion</key>
-                <string>26.0</string>
-                <key>DTSDKBuild</key>
-                <string>22A3362</string>
-                <key>DTSDKName</key>
-                <string>iphoneos26.0</string>
-                <key>DTXcode</key>
-                <string>1600</string>
-                <key>DTXcodeBuild</key>
-                <string>16A242d</string>
+                {build_tools}
                 <key>LSEnvironment</key>
                 <dict>
                     <key>RUST_BACKTRACE</key>
@@ -454,6 +437,7 @@ impl PlistValues {
             name = self.name,
             executable = self.executable,
             version = self.version,
+            build_tools = self.build_tools.plist_keys(),
         )
     }
     fn to_tvos_plist_file(&self) -> String {
@@ -463,8 +447,6 @@ impl PlistValues {
             <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
             <plist version="1.0">
             <dict>
-            <key>BuildMachineOSBuild</key>
-            <string>23B2082</string>
             <key>CFBundleDevelopmentRegion</key>
             <string>en</string>
             <key>CFBundleExecutable</key>
@@ -481,28 +463,9 @@ impl PlistValues {
             <string>APPL</string>
             <key>CFBundleShortVersionString</key>
             <string>{version}</string>
-            <key>CFBundleSupportedPlatforms</key>
-            <array>
-            <string>AppleTVOS</string>
-            </array>
             <key>CFBundleVersion</key>
             <string>{version}</string>
-            <key>DTCompiler</key>
-            <string>com.apple.compilers.llvm.clang.1_0</string>
-            <key>DTPlatformBuild</key>
-            <string>21J351</string>
-            <key>DTPlatformName</key>
-            <string>appletvos</string>
-            <key>DTPlatformVersion</key>
-            <string>15.0</string>
-            <key>DTSDKBuild</key>
-            <string>21J351</string>
-            <key>DTSDKName</key>
-            <string>appletvos17.0</string>
-            <key>DTXcode</key>
-            <string>1501</string>
-            <key>DTXcodeBuild</key>
-            <string>15A507</string>
+            {build_tools}
             <key>LSRequiresIPhoneOS</key>
             <true/>
             <key>MinimumOSVersion</key>
@@ -546,6 +509,7 @@ impl PlistValues {
             name = self.name,
             executable = self.executable,
             version = self.version,
+            build_tools = self.build_tools.plist_keys(),
         )
     }
 }
@@ -833,6 +797,7 @@ pub fn build(
         name: display_name,
         executable: binary_name.clone(),
         version: "1.0.0".to_string(),
+        build_tools: BuildTools::selected(apple_target)?,
     };
     let generated_plist = plist.to_plist_file(apple_target.os());
     let plist_contents = match info_plist {
@@ -988,7 +953,6 @@ pub fn build(
                 &app_dir,
                 &plist.identifier,
                 &app_plist,
-                apple_target,
                 &build_dir.join(&ext.bin),
             )?;
         }
