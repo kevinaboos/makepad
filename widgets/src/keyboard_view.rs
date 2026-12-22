@@ -16,9 +16,15 @@ script_mod! {
 const KEYBOARD_SHIFT_EPSILON: f64 = 0.5;
 const KEYBOARD_RECONCILE_DURATION: f64 = 0.10;
 const KEYBOARD_RECONCILE_EASE: Ease = Ease::OutCubic;
+/// The soft keyboard has settled at its full height once that height hasn't changed for this long.
+const KEYBOARD_SETTLE_DURATION: f64 = 0.10;
+/// Until we've seen the soft keyboard's full height, we expect it to cover half of the window,
+/// and at least this many points, because it covers more than half of a phone's screen in landscape.
+const MIN_EXPECTED_KEYBOARD_HEIGHT: f64 = 270.0;
 
 /// Moves its content out from under the soft keyboard, by panning it up or by shrinking it.
 /// KeyboardViews can nest, and only the innermost one around the focused text input moves anything.
+/// If that text input is in a `Modal`, the outermost one moves that modal instead of its own content.
 #[derive(Script, ScriptHook, Widget)]
 pub struct KeyboardView {
     #[source]
@@ -49,6 +55,7 @@ pub struct KeyboardView {
     /// Minimum gap (in Makepad layout points) preserved between the focused IME field's
     /// bottom edge and the top of the on-screen keyboard. Acts as breathing room
     /// so the cursor isn't pressed flush against the keyboard.
+    /// It's also the gap above that field and below its dialog when the whole dialog fits above the keyboard.
     #[live]
     keyboard_min_shift: f64,
     /// Reflow content into the space above the keyboard instead of panning
@@ -68,6 +75,9 @@ pub struct KeyboardView {
     /// Current vertical scroll offset applied to the inner content (Makepad layout points).
     #[rust]
     keyboard_shift: f64,
+    /// Whether `keyboard_shift` is only for the dialog around the focused text input, while our content stays put.
+    #[rust]
+    is_shift_for_dialog: bool,
     /// Last known on-screen keyboard height in Makepad layout points. Stored so the
     /// shift can be recomputed when the focused IME area moves due to a layout
     /// reflow that happens while the keyboard stays open.
@@ -79,6 +89,12 @@ pub struct KeyboardView {
     /// focused field's measured rect moved).
     #[rust]
     last_reconciled_keyboard_height: f64,
+    /// The soft keyboard's height once it's all the way up, or 0 if we don't know it for this window size yet.
+    /// Android only reports how far the keyboard has slid up so far, so while it's sliding, this is its last full height.
+    #[rust]
+    full_keyboard_height: f64,
+    #[rust]
+    keyboard_settle_timer: Timer,
     #[rust(AnimState::Closed)]
     anim_state: AnimState,
     #[rust]
@@ -127,7 +143,8 @@ impl KeyboardView {
         if keyboard_height <= 0.0 || !self.owns_ime(cx) {
             return 0.0;
         }
-        let window_inner_size = cx.windows[CxWindowPool::id_zero()].window_geom.inner_size;
+        let window_geom = &cx.windows[CxWindowPool::id_zero()].window_geom;
+        let window_inner_size = window_geom.inner_size;
         if self.keyboard_resize {
             // We only shrink by how far the keyboard reaches up past our bottom edge,
             // so whatever is below us (like a safe area inset) just goes behind it.
@@ -157,9 +174,45 @@ impl KeyboardView {
         // every frame.
         let keyboard_height = keyboard_height.min(window_inner_size.y).max(0.0);
         let keyboard_top = window_inner_size.y - keyboard_height;
-        let ime_natural_bottom = ime_rect.pos.y + ime_rect.size.y + self.keyboard_shift;
-        let needed = ime_natural_bottom + self.keyboard_min_shift - keyboard_top;
+        let ime_natural_bottom = match cx.ime_dialog {
+            Some(dialog) => dialog.input_bottom,
+            None => ime_rect.pos.y + ime_rect.size.y + self.content_shift(),
+        };
+        let mut needed = ime_natural_bottom + self.keyboard_min_shift - keyboard_top;
+        // The dialog around the IME field stays above the keyboard too, along with the buttons at its bottom,
+        // unless that would push the IME field off the top of the screen.
+        if let Some(dialog) = cx.ime_dialog {
+            let full_keyboard_height = if self.full_keyboard_height > 0.0 {
+                self.full_keyboard_height
+            } else {
+                (window_inner_size.y * 0.5).max(MIN_EXPECTED_KEYBOARD_HEIGHT)
+            };
+            let full_keyboard_top = window_inner_size.y - full_keyboard_height.max(keyboard_height);
+            let max_shift = dialog.input_top - window_geom.safe_area_insets.top - self.keyboard_min_shift;
+            if dialog.needed_bottom - max_shift + self.keyboard_min_shift <= full_keyboard_top {
+                needed = (dialog.bottom + self.keyboard_min_shift - keyboard_top).min(max_shift);
+            }
+        }
         needed.max(0.0).min(keyboard_height)
+    }
+
+    /// Like `compute_target_shift()`, but also notes whether that shift moves a dialog or our own content.
+    fn update_target_shift(&mut self, cx: &mut Cx, keyboard_height: f64) -> f64 {
+        let target = self.compute_target_shift(keyboard_height, cx);
+        let is_for_dialog = cx.ime_dialog.is_some() && self.outer_ime_scope == 0 && !self.keyboard_resize;
+        if is_for_dialog != self.is_shift_for_dialog {
+            self.is_shift_for_dialog = is_for_dialog;
+            // Our content hasn't moved along with the dialog, so it starts from there.
+            if !is_for_dialog {
+                self.set_keyboard_shift(cx, 0.0);
+            }
+        }
+        target
+    }
+
+    /// How far our own content is panned up.
+    fn content_shift(&self) -> f64 {
+        if self.keyboard_resize || self.is_shift_for_dialog { 0.0 } else { self.keyboard_shift }
     }
 
     /// Whether the focused text input is inside us, but not inside another KeyboardView inside us.
@@ -178,7 +231,7 @@ impl KeyboardView {
             cx.redraw_area_in_draw(self.area);
         }
         self.keyboard_shift = shift;
-        // Overlays like modals aren't inside any of us, so they pan along with the outermost one.
+        // Overlays like modals aren't inside any of us, so the outermost one tells them how far to pan.
         if !self.keyboard_resize && self.outer_ime_scope == 0 {
             cx.keyboard_shift = self.keyboard_shift;
         }
@@ -209,7 +262,19 @@ impl KeyboardView {
         self.redraw(cx);
     }
 
+    /// Waits for the soft keyboard to settle at its full height, if it's open at all.
+    fn start_settle_timer(&mut self, cx: &mut Cx) {
+        cx.stop_timer(self.keyboard_settle_timer);
+        self.keyboard_settle_timer = if self.keyboard_height > 0.0 {
+            cx.start_timeout(KEYBOARD_SETTLE_DURATION)
+        } else {
+            Timer::empty()
+        };
+    }
+
     fn animate_to_zero(&mut self, cx: &mut Cx, start_time: f64, duration: f64, ease: Ease) {
+        cx.stop_timer(self.keyboard_settle_timer);
+        self.keyboard_settle_timer = Timer::empty();
         if duration <= 0.0 || self.keyboard_shift <= KEYBOARD_SHIFT_EPSILON {
             self.set_keyboard_shift(cx, 0.0);
             self.anim_state = AnimState::Closed;
@@ -231,8 +296,7 @@ impl KeyboardView {
         self.outer_ime_scope = std::mem::replace(&mut cx.ime_scope, self.widget_uid().0);
         cx.begin_turtle(
             walk,
-            self.outer_layout
-                .with_scroll(dvec2(0., if self.keyboard_resize { 0.0 } else { self.keyboard_shift })),
+            self.outer_layout.with_scroll(dvec2(0., self.content_shift())),
         );
     }
 
@@ -285,6 +349,17 @@ impl Widget for KeyboardView {
                 _ => (),
             }
         }
+        if self.keyboard_settle_timer.is_event(event).is_some() && self.keyboard_height > 0.0 {
+            self.full_keyboard_height = self.keyboard_height;
+            // The post-draw reconcile moves us if this changes whether a dialog has enough room.
+            self.redraw(cx);
+        }
+        if let Event::WindowGeomChange(e) = event {
+            if e.new_geom.inner_size != e.old_geom.inner_size {
+                self.full_keyboard_height = 0.0;
+                self.start_settle_timer(cx);
+            }
+        }
         if let Event::VirtualKeyboard(vk) = event {
             match vk {
                 VirtualKeyboardEvent::WillShow {
@@ -300,7 +375,8 @@ impl Widget for KeyboardView {
                     // WillShow with the new height instead of needing a separate
                     // event variant.
                     self.keyboard_height = *height;
-                    let target = self.compute_target_shift(*height, cx);
+                    self.full_keyboard_height = *height;
+                    let target = self.update_target_shift(cx, *height);
                     self.animate_to_shift(cx, *time, target, *duration, *ease);
                 }
                 VirtualKeyboardEvent::WillHide {
@@ -325,6 +401,7 @@ impl Widget for KeyboardView {
                         return;
                     }
                     self.keyboard_height = *height;
+                    self.start_settle_timer(cx);
                     self.anim_state = AnimState::Open;
                     // Apply the content shift here, at event time, *before*
                     // the draw this redraw schedules. The focused field's IME
@@ -339,7 +416,7 @@ impl Widget for KeyboardView {
                     // area is not valid yet, fall back to the post-draw
                     // reconcile below. Shrinking doesn't need that rect.
                     if self.keyboard_resize || cx.get_ime_area_rect().size.y > 0.0 {
-                        let target = self.compute_target_shift(*height, cx);
+                        let target = self.update_target_shift(cx, *height);
                         self.set_keyboard_shift(cx, target);
                     }
                     self.redraw(cx);
@@ -447,7 +524,7 @@ impl Widget for KeyboardView {
                     .abs()
                     > KEYBOARD_SHIFT_EPSILON;
                 self.last_reconciled_keyboard_height = self.keyboard_height;
-                let new_target = self.compute_target_shift(self.keyboard_height, cx);
+                let new_target = self.update_target_shift(cx, self.keyboard_height);
                 if (new_target - self.keyboard_shift).abs() > KEYBOARD_SHIFT_EPSILON {
                     let time = cx.time();
                     // While the keyboard height is still arriving frame-by-frame

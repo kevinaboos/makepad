@@ -271,7 +271,7 @@ pub use {
         draw_shader::{DrawShaderAttrFormat, DrawShaderInputPacking, DrawShaderInputs},
         gpu_info::GpuPerformance,
         ime::{
-            AutoCapitalize, AutoCorrect, InputMode, ReturnKeyType, SoftKeyboardConfig,
+            AutoCapitalize, AutoCorrect, ImeDialog, InputMode, ReturnKeyType, SoftKeyboardConfig,
             TextInputConfig,
         },
         macos_menu::MacosMenu,

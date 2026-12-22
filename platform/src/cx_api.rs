@@ -1381,6 +1381,8 @@ impl Cx {
             self.keyboard.is_text_ime_hide_deferred = false;
             self.ime_area = area;
             self.ime_area_scope = self.ime_scope;
+            // A dialog around it sets this again once it has drawn its content.
+            self.ime_dialog = None;
             let rect = area.rect(self);
             self.publish_hosted_ime(crate::ime::HostedImeState {
                 visible: !config.is_read_only
@@ -2125,6 +2127,11 @@ impl Cx {
         self.new_draw_event
             .draw_lists_and_children
             .push(draw_list_id);
+    }
+
+    /// The area of the text input that last showed the IME, which changes whenever that text input is drawn.
+    pub fn ime_area(&self) -> Area {
+        self.ime_area
     }
 
     pub fn get_ime_area_rect(&self) -> Rect {

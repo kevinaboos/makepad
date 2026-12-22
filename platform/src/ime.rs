@@ -204,6 +204,21 @@ pub struct TextInputConfig {
     pub is_read_only: bool,
 }
 
+/// The dialog around the focused text input, which stays above the soft keyboard too if there's enough room.
+/// These are its positions before the soft keyboard shifts it up, so a shift of N points moves them up by N points.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ImeDialog {
+    /// The text input's top edge.
+    pub input_top: f64,
+    /// The text input's bottom edge.
+    pub input_bottom: f64,
+    /// The bottom of what needs to stay visible along with the text input, e.g., the buttons at the end.
+    /// If the dialog scrolls, this can be below its bottom edge.
+    pub needed_bottom: f64,
+    /// The dialog's bottom edge.
+    pub bottom: f64,
+}
+
 impl TextInputConfig {
     /// True for credential fields (username/password/email) iOS associates with login
     /// AutoFill, which "taint" a reused text view (so we recreate it when leaving one).
