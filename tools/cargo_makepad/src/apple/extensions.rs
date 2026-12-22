@@ -26,7 +26,8 @@ pub(super) struct BundleConfig {
 pub(super) struct Extension {
     /// The `[[bin]]` target that is the extension's executable.
     pub(super) bin: String,
-    /// The bundle's name: `PlugIns/<name>.appex`, and its `CFBundleName`.
+    /// The name of the bundle, `PlugIns/<name>.appex`, and of the executable in it:
+    /// the App Store refuses an extension whose two names differ.
     pub(super) name: String,
     /// Appended to the app's bundle id, after a dot.
     pub(super) bundle_id_suffix: String,
@@ -233,7 +234,7 @@ impl Extension {
     }
 
     /// Writes the extension's bundle into `app_dir`, with the executable built at `src_bin`.
-    /// Its versions, build tools, minimum OS and device families are the app's, from `app_plist`.
+    /// Its versions, build tools and device requirements are the app's, from `app_plist`.
     pub(super) fn bundle(
         &self,
         app_dir: &Path,
@@ -245,17 +246,19 @@ impl Extension {
         let mut entries = vec![
             ("CFBundleDevelopmentRegion".to_string(), string("en")),
             ("CFBundleDisplayName".to_string(), string(&self.name)),
-            ("CFBundleExecutable".to_string(), string(&self.bin)),
+            ("CFBundleExecutable".to_string(), string(&self.name)),
             ("CFBundleIdentifier".to_string(), string(&self.bundle_id(app_bundle_id))),
             ("CFBundleInfoDictionaryVersion".to_string(), string("6.0")),
             ("CFBundleName".to_string(), string(&self.name)),
             ("CFBundlePackageType".to_string(), string("XPC!")),
         ];
-        // The App Store wants the app's versions in its extensions, and a matching toolchain.
+        // The App Store wants the app's versions in its extensions, a matching toolchain,
+        // and `arm64` among the required device capabilities.
         for (key, value) in app_plist.as_dict().unwrap_or_default() {
             let copy = matches!(
                 key.as_str(),
-                "CFBundleShortVersionString" | "CFBundleSupportedPlatforms" | "CFBundleVersion" | "MinimumOSVersion" | "UIDeviceFamily"
+                "CFBundleShortVersionString" | "CFBundleSupportedPlatforms" | "CFBundleVersion" | "MinimumOSVersion"
+                    | "UIDeviceFamily" | "UIRequiredDeviceCapabilities"
             ) || key.starts_with("DT");
             if copy {
                 entries.push((key.clone(), value.clone()));
@@ -277,7 +280,7 @@ impl Extension {
         let appex_dir = self.appex_dir(app_dir);
         mkdir(&appex_dir)?;
         write_text(&appex_dir.join("Info.plist"), &plist)?;
-        cp(src_bin, &appex_dir.join(&self.bin), true)?;
+        cp(src_bin, &appex_dir.join(&self.name), true)?;
         Ok(appex_dir)
     }
 }
