@@ -1998,6 +1998,14 @@ impl TextInput {
         }
     }
 
+    /// Makes the next draw send our text to the platform even if it hasn't changed,
+    /// e.g., because the platform thinks that we took text that we rejected.
+    fn force_ime_sync(&mut self, cx: &mut Cx) {
+        self.last_sent_ime_sel_start = usize::MAX;
+        self.last_sent_ime_sel_end = usize::MAX;
+        self.draw_bg.redraw(cx);
+    }
+
     fn update_ime_context(&mut self, cx: &mut Cx) {
         if self.has_composition() {
             return;
@@ -3220,10 +3228,20 @@ impl Widget for TextInput {
                     return;
                 }
 
-                // Handle iOS range replacement (autocorrect/paste)
-                if let Some((start, end)) = event.replace_range {
+                if let (Some((start, end)), true) = (event.replace_range, event.replace_last) {
+                    // An IME can also compose text that's already there, which works as if it were selected.
+                    let cursor = |offset: CharOffset| Cursor {
+                        index: offset.to_byte_index(&self.text),
+                        prefer_next_row: false,
+                    };
+                    let selection = Selection { anchor: cursor(start), cursor: cursor(end) };
+                    self.set_selection(cx, selection);
+                }
+                // Handle iOS and macOS range replacement (autocorrect/paste/accent menu/dictation)
+                else if let Some((start, end)) = event.replace_range {
                     let filtered_text = self.filter_input(&event.input, false);
                     if filtered_text.is_empty() && !event.input.is_empty() {
+                        self.force_ime_sync(cx);
                         self.update_ime_context(cx);
                         return;
                     }
@@ -3255,6 +3273,9 @@ impl Widget for TextInput {
 
                 // Handle regular text input and composition (all platforms)
                 let input = self.filter_input(&event.input, false);
+                if input != event.input {
+                    self.force_ime_sync(cx);
+                }
                 if input.is_empty() {
                     // Composition cancelled, remove preview text
                     if event.replace_last && self.has_composition() {

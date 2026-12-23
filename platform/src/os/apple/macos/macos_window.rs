@@ -18,6 +18,7 @@ use {
                     with_macos_app, MacosApp,
                 },
                 macos_event::MacosEvent,
+                macos_ime::MacosImeText,
             },
         },
         screen::{clamp_point_to_screens, fit_window_rect_to_screens, ScreenGeom},
@@ -26,7 +27,7 @@ use {
             WindowBackdrop, WindowId, WindowVisuals,
         },
     },
-    std::{cell::Cell, os::raw::c_void, path::Path, rc::Rc},
+    std::{cell::Cell, ops::Range, os::raw::c_void, path::Path, rc::Rc},
 };
 
 #[derive(Clone)]
@@ -40,6 +41,8 @@ pub struct MacosWindow {
     pub(crate) ime_rect: Rect,
     // When ime_active is false, key events are not forward to NSTextInputContext so IME dose not active.
     pub(crate) ime_active: bool,
+    // `None` if the focused widget doesn't tell us its text, or if that's a password.
+    pub(crate) ime_text: Option<MacosImeText>,
     pub(crate) is_fullscreen: bool,
     pub(crate) is_popup: bool,
     pub(crate) macos_config: MacosWindowConfig,
@@ -123,6 +126,7 @@ impl MacosWindow {
                 last_mouse_pos: Vec2d::default(),
                 buttons_down: MouseButton::empty(),
                 ime_active: false,
+                ime_text: None,
             }
         }
     }
@@ -1339,18 +1343,36 @@ impl MacosWindow {
         MacosApp::defer_window_closed(self.window_id);
     }
 
-    pub fn send_text_input(&mut self, input: String, replace_last: bool) {
+    /// Sends `input` to the focused text input, where it replaces `range`,
+    /// or else the composition or the selection.
+    /// If it's still being composed, `selection` is the part of it that's selected.
+    pub fn send_text_input(
+        &mut self,
+        input: String,
+        range: Option<Range<usize>>,
+        selection: Option<Range<usize>>,
+    ) {
+        let text = self.ime_text.as_ref();
+        // The caret goes after text that replaces the selection, unlike with other ranges.
+        let range = range.filter(|range| !text.is_some_and(|text| text.selection() == *range));
+        let replaces_text = range.as_ref().is_some_and(|range| !range.is_empty());
         self.do_callback(MacosEvent::TextInput(TextInputEvent {
-            input: input,
-            was_paste: false,
-            replace_last: replace_last,
+            input: input.clone(),
+            // AppKit's range means nothing to a widget that didn't tell us its text.
+            replace_last: selection.is_some() || (text.is_none() && replaces_text),
+            replace_range: text.zip(range.clone()).map(|(text, range)| text.char_offsets(range)),
             ..Default::default()
-        }))
+        }));
+        // AppKit can ask for the text again before the text input is drawn and tells us about it.
+        if let Some(text) = &mut self.ime_text {
+            text.replace(range, &input, selection);
+        }
     }
 
     pub fn set_ime_active(&mut self, active: bool) {
         self.ime_active = active;
         if !active {
+            self.ime_text = None;
             unsafe {
                 let has_marked_text: BOOL = msg_send![self.view, hasMarkedText];
                 if has_marked_text != NO {

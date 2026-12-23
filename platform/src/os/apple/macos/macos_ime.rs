@@ -1,4 +1,105 @@
-use std::collections::HashMap;
+use {
+    crate::{event::CharOffset, os::apple::apple_sys::NSRange},
+    std::{collections::HashMap, ops::Range},
+};
+
+/// A copy of the focused text input's text, which AppKit asks for, e.g., because dictation only
+/// starts with a capital letter at the start of a sentence.
+///
+/// All ranges count UTF-16 units from the start of the text, like AppKit's.
+#[derive(Clone)]
+pub(crate) struct MacosImeText {
+    text: Vec<u16>,
+    selection: Range<usize>,
+    /// The part that's still being composed, which AppKit calls the marked text.
+    /// This is empty if there's none.
+    composition: Range<usize>,
+}
+
+impl MacosImeText {
+    pub(crate) fn new(
+        text: &str,
+        selection: Range<CharOffset>,
+        composition: Option<Range<CharOffset>>,
+    ) -> Self {
+        let to_utf16 = |range: Range<CharOffset>| {
+            range.start.to_utf16_index(text)..range.end.to_utf16_index(text)
+        };
+        Self {
+            text: text.encode_utf16().collect(),
+            selection: to_utf16(selection),
+            composition: composition.map_or(0..0, to_utf16),
+        }
+    }
+
+    pub(crate) fn selection(&self) -> Range<usize> {
+        self.selection.clone()
+    }
+
+    pub(crate) fn composition(&self) -> Range<usize> {
+        self.composition.clone()
+    }
+
+    /// The part of `range` that's within the text, and what it says.
+    pub(crate) fn part(&self, range: Range<usize>) -> (Range<usize>, String) {
+        let range = self.clamp(range);
+        (range.clone(), String::from_utf16_lossy(&self.text[range]))
+    }
+
+    pub(crate) fn char_offsets(&self, range: Range<usize>) -> (CharOffset, CharOffset) {
+        let range = self.clamp(range);
+        let count = |end| CharOffset(char::decode_utf16(self.text[..end].iter().copied()).count());
+        (count(range.start), count(range.end))
+    }
+
+    /// Replaces `range`, or else the composition or the selection, like the text input does.
+    /// If `text` is still being composed, `selection` is the part of it that's selected.
+    pub(crate) fn replace(
+        &mut self,
+        range: Option<Range<usize>>,
+        text: &str,
+        selection: Option<Range<usize>>,
+    ) {
+        let replaced = self.clamp(match &range {
+            Some(range) => range.clone(),
+            None if self.composition.is_empty() => self.selection(),
+            None => self.composition(),
+        });
+        let Range { start, end } = replaced;
+        self.text.splice(replaced, text.encode_utf16());
+        let new_end = start + text.encode_utf16().count();
+        self.composition = if selection.is_some() { start..new_end } else { 0..0 };
+        let index_in_new = |index: usize| start + index.min(new_end - start);
+        let index_after_edit = |index: usize| match index {
+            _ if index >= end => index - end + new_end,
+            _ if index <= start => index,
+            _ => new_end,
+        };
+        self.selection = match selection {
+            Some(selection) => index_in_new(selection.start)..index_in_new(selection.end),
+            None if range.is_none() => new_end..new_end,
+            None => index_after_edit(self.selection.start)..index_after_edit(self.selection.end),
+        };
+    }
+
+    fn clamp(&self, range: Range<usize>) -> Range<usize> {
+        let end = range.end.min(self.text.len());
+        range.start.min(end)..end
+    }
+}
+
+/// `None` if AppKit means no specific range.
+pub(crate) fn from_ns_range(range: NSRange) -> Option<Range<usize>> {
+    let (start, length) = (range.location as usize, range.length as usize);
+    (start < isize::MAX as usize).then(|| start..start.saturating_add(length))
+}
+
+pub(crate) fn to_ns_range(range: Range<usize>) -> NSRange {
+    NSRange {
+        location: range.start as u64,
+        length: range.len() as u64,
+    }
+}
 
 #[derive(Default)]
 struct ImeKeyEvent {

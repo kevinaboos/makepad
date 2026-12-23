@@ -18,6 +18,7 @@ use {
             macos::{
                 macos_app::{try_with_macos_app, wake_event_loop, with_macos_app, MacosApp},
                 macos_event::MacosEvent,
+                macos_ime::{from_ns_range, to_ns_range},
                 macos_window::{clear_marked_text_ivar, get_cocoa_window},
             },
         },
@@ -865,6 +866,10 @@ pub fn define_cocoa_view_class() -> *const Class {
 
     // NSTextInput protocol
     extern "C" fn marked_range(this: &Object, _sel: Sel) -> NSRange {
+        let composition = get_cocoa_window(this).ime_text.as_ref().map(|text| text.composition());
+        if let Some(composition) = composition.filter(|range| !range.is_empty()) {
+            return to_ns_range(composition);
+        }
         unsafe {
             let marked_text: ObjcId = *this.get_ivar("markedText");
             let length = marked_text.length();
@@ -882,11 +887,9 @@ pub fn define_cocoa_view_class() -> *const Class {
         }
     }
 
-    extern "C" fn selected_range(_this: &Object, _sel: Sel) -> NSRange {
-        NSRange {
-            location: 0,
-            length: 1,
-        }
+    extern "C" fn selected_range(this: &Object, _sel: Sel) -> NSRange {
+        let text = get_cocoa_window(this).ime_text.as_ref();
+        to_ns_range(text.map_or(0..1, |text| text.selection()))
     }
 
     extern "C" fn has_marked_text(this: &Object, _sel: Sel) -> BOOL {
@@ -900,8 +903,8 @@ pub fn define_cocoa_view_class() -> *const Class {
         this: &mut Object,
         _sel: Sel,
         string: ObjcId,
-        _selected_range: NSRange,
-        _replacement_range: NSRange,
+        selected_range: NSRange,
+        replacement_range: NSRange,
     ) {
         unsafe {
             with_macos_app(|app| {
@@ -930,7 +933,12 @@ pub fn define_cocoa_view_class() -> *const Class {
                 string
             };
             let composition = nsstring_to_string(characters);
-            get_cocoa_window(this).send_text_input(composition, true);
+            let selection = from_ns_range(selected_range).unwrap_or_default();
+            get_cocoa_window(this).send_text_input(
+                composition,
+                from_ns_range(replacement_range),
+                Some(selection),
+            );
         }
     }
 
@@ -951,7 +959,7 @@ pub fn define_cocoa_view_class() -> *const Class {
             // routing through here, so this only fires for genuine discards and is
             // a no-op when the widget has no active composition.)
             clear_marked_text_ivar(this);
-            get_cocoa_window(this).send_text_input(String::new(), true);
+            get_cocoa_window(this).send_text_input(String::new(), None, Some(0..0));
         }
     }
 
@@ -960,17 +968,32 @@ pub fn define_cocoa_view_class() -> *const Class {
     }
 
     extern "C" fn attributed_substring_for_proposed_range(
-        _this: &Object,
+        this: &Object,
         _sel: Sel,
-        _range: NSRange,
-        _actual_range: *mut c_void,
+        range: NSRange,
+        actual_range: *mut c_void,
     ) -> ObjcId {
-        nil
+        let text = get_cocoa_window(this).ime_text.as_ref();
+        let Some((text, range)) = text.zip(from_ns_range(range)) else {
+            return nil;
+        };
+        let (range, part) = text.part(range);
+        if part.is_empty() {
+            return nil;
+        }
+        unsafe {
+            if let Some(actual_range) = (actual_range as *mut NSRange).as_mut() {
+                *actual_range = to_ns_range(range);
+            }
+            let string: ObjcId = msg_send![class!(NSAttributedString), alloc];
+            let string: ObjcId = msg_send![string, initWithString: str_to_nsstring(&part)];
+            msg_send![string, autorelease]
+        }
     }
 
     extern "C" fn character_index_for_point(_this: &Object, _sel: Sel, _point: NSPoint) -> u64 {
-        // println!("character_index_for_point");
-        0
+        // This is NSNotFound, because we don't know where the characters are.
+        i64::MAX as u64
     }
 
     extern "C" fn first_rect_for_character_range(
@@ -1037,7 +1060,7 @@ pub fn define_cocoa_view_class() -> *const Class {
             // Finish native composition before application callbacks can move
             // focus or start another one. The widget receives the commit below.
             clear_marked_text_ivar(this);
-            get_cocoa_window(this).send_text_input(string, replacement_range.length != 0);
+            get_cocoa_window(this).send_text_input(string, from_ns_range(replacement_range), None);
             let input_context: ObjcId = msg_send![this, inputContext];
             let () = msg_send![input_context, invalidateCharacterCoordinates];
             let () = msg_send![this, setNeedsDisplay: YES];

@@ -32,6 +32,7 @@ use {
                         set_native_appearance, try_with_macos_app, with_macos_app, MacosApp,
                     },
                     macos_event::MacosEvent,
+                    macos_ime::MacosImeText,
                     macos_window::MacosWindow,
                 },
             },
@@ -2062,7 +2063,7 @@ impl Cx {
                         set_metal_layer_background_color(metal_window.ca_layer, layer_alpha);
                     }
                 }
-                CxOsOp::ShowTextIME(area, cursor_rect, _config) => {
+                CxOsOp::ShowTextIME(area, cursor_rect, config) => {
                     // Convert both corners of the caret line rect (area-relative,
                     // logical px) into window content-view points so the height is
                     // scaled correctly along with the position.
@@ -2079,9 +2080,15 @@ impl Cx {
                         pos: top_left,
                         size: bottom_right - top_left,
                     };
+                    let ime_text = self.os.synced_ime_text.take();
                     metal_windows.iter_mut().for_each(|w| {
                         w.cocoa_window.set_ime_active(true);
                         w.cocoa_window.set_ime_rect(ime_rect);
+                        if config.is_secure {
+                            w.cocoa_window.ime_text = None;
+                        } else if ime_text.is_some() {
+                            w.cocoa_window.ime_text.clone_from(&ime_text);
+                        }
                     });
                 }
                 CxOsOp::HideTextIME => {
@@ -2136,8 +2143,14 @@ impl Cx {
                 CxOsOp::CancelHttpRequest { request_id } => {
                     let _ = self.net.http_cancel(request_id);
                 }
-                // These ops are mobile-only (soft keyboard, clipboard UI); no-op on macOS
-                CxOsOp::SyncImeState { .. } => {}
+                CxOsOp::SyncImeState {
+                    text,
+                    selection,
+                    composition,
+                } => {
+                    self.os.synced_ime_text = Some(MacosImeText::new(&text, selection, composition));
+                }
+                // These ops are mobile-only (clipboard UI); no-op on macOS
                 CxOsOp::ShowClipboardActions { .. } => {}
                 CxOsOp::HideClipboardActions => {}
                 CxOsOp::CopyToClipboard(content) => {
@@ -2754,6 +2767,9 @@ pub struct CxOs {
     pub(crate) native_camera_previews: HashMap<LiveId, MacosNativeCameraPreview>,
     pub(crate) system_browsers: HashMap<LiveId, MacosSystemBrowser>,
     pub(crate) internal_drag_items: Option<Arc<Vec<DragItem>>>,
+    /// What a text input told us about its text. Its next `ShowTextIME` passes it on to the windows,
+    /// as the text input that had the key focus before can still send a `HideTextIME` until then.
+    synced_ime_text: Option<MacosImeText>,
 }
 
 /// Completes the handshake with a development runner, if one launched us.
