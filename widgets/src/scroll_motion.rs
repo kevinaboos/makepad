@@ -145,6 +145,10 @@ pub const FLING_MIN_SAMPLE_SPAN: f64 = 0.01;
 /// whole gesture, which under-reads a flick that accelerates toward the end.
 pub const FLING_VELOCITY_SPAN: f64 = 0.04;
 
+/// A finger that sat still for this long (in seconds) before it lifted came to rest,
+/// so it doesn't fling the content. Android's `VelocityTracker` uses the same 40 ms.
+pub const RELEASE_REST_TIME: f64 = 0.04;
+
 /// How recently a fling must have been caught for a same-direction re-flick to
 /// add the caught speed back (see [`CaughtFling`]). Measured from the catching
 /// touch to the lift that re-flicks; holding longer is a deliberate stop.
@@ -474,7 +478,8 @@ pub fn push_sample(samples: &mut Vec<ScrollSample>, abs: f64, time: f64) {
 ///
 /// Returns `(release_velocity, total_delta)`. A release should become a fling only if
 /// `total_delta.abs() > FLING_MIN_TOTAL_DELTA` and the velocity exceeds the widget's
-/// minimum; otherwise the lift is a stop, not a flick.
+/// minimum, and not if the finger [`rested_before_release`]; otherwise the lift is a
+/// stop, not a flick.
 pub fn estimate_release_velocity(samples: &[ScrollSample]) -> (f64, f64) {
     let mut total_delta = 0.0;
     for w in samples.windows(2) {
@@ -504,6 +509,12 @@ pub fn estimate_release_velocity(samples: &[ScrollSample]) -> (f64, f64) {
         0.0
     };
     (release_velocity, total_delta)
+}
+
+/// Whether a finger that lifted at `time` had come to rest by then. Its `samples` alone may
+/// not show that, since some touch screens report nothing while a finger rests.
+pub fn rested_before_release(samples: &[ScrollSample], time: f64) -> bool {
+    samples.last().is_some_and(|last| time - last.time > RELEASE_REST_TIME)
 }
 
 /// A fling that a press caught. If that finger flicks the content on right away, the

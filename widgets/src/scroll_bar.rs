@@ -3,10 +3,10 @@ use crate::event::{ScrollDirection, ScrollEvent, ScrollPhase, TouchState};
 use crate::makepad_derive_widget::*;
 use crate::makepad_draw::*;
 use crate::scroll_motion::{
-    estimate_release_velocity, press_settles_finger_scroll, push_sample, rubber_band_bounce,
-    soften_bounce_velocity, stretch_displayed, stretch_raw, CaughtFling, Fling, FrameClock,
-    ScrollSample, CATCH_PRESS_WINDOW, COAST_STREAM_TIMEOUT, FLING_DECEL_RATE_PER_MS,
-    FLING_MIN_TOTAL_DELTA, MOMENTUM_CUT_TOUCH_WINDOW, PER_FRAME_TO_PER_SECOND,
+    estimate_release_velocity, press_settles_finger_scroll, push_sample, rested_before_release,
+    rubber_band_bounce, soften_bounce_velocity, stretch_displayed, stretch_raw, CaughtFling,
+    Fling, FrameClock, ScrollSample, CATCH_PRESS_WINDOW, COAST_STREAM_TIMEOUT,
+    FLING_DECEL_RATE_PER_MS, FLING_MIN_TOTAL_DELTA, MOMENTUM_CUT_TOUCH_WINDOW, PER_FRAME_TO_PER_SECOND,
     RUBBER_BAND_STRETCH_STIFFNESS, RUBBER_BAND_TOUCH_RANGE,
 };
 
@@ -1157,7 +1157,11 @@ impl ScrollBar {
                     // decelerate identically in every scrollable view.
                     let (release_velocity, total_delta) = estimate_release_velocity(samples);
                     let max_velocity = self.flick_scroll_maximum * PER_FRAME_TO_PER_SECOND;
-                    let release_velocity = release_velocity.clamp(-max_velocity, max_velocity);
+                    let release_velocity = if rested_before_release(samples, fe.time) {
+                        0.0
+                    } else {
+                        release_velocity.clamp(-max_velocity, max_velocity)
+                    };
                     let min_velocity = self.flick_scroll_minimum * PER_FRAME_TO_PER_SECOND;
                     if self.overscroll != 0.0 {
                         // Lifted while stretched past an edge: spring back, with the

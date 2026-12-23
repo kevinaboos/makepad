@@ -2,7 +2,10 @@ use crate::{
     animator::*, button::*, label::*, makepad_derive_widget::*, makepad_draw::*, view::*,
     widget::*, widget_match_event::WidgetMatchEvent, widget_tree::CxWidgetExt,
     event::{BackGestureEdge, BackGestureState, ScrollEvent, ScrollPhase, TouchPoint, TouchState, TouchUpdateEvent},
-    scroll_motion::{critically_damped_spring, estimate_release_velocity, push_sample, FrameClock, ScrollSample},
+    scroll_motion::{
+        critically_damped_spring, estimate_release_velocity, push_sample, rested_before_release,
+        FrameClock, ScrollSample,
+    },
 };
 use std::{cell::Cell, collections::HashMap};
 
@@ -19,9 +22,6 @@ const RELEASE_PROJECTION_TIME: f64 = 0.3;
 
 /// The fastest release velocity we honor, in layout px per second.
 const MAX_RELEASE_VELOCITY: f64 = 8000.0;
-
-/// A swipe that sat still this long (in seconds) before letting go gets no velocity.
-const STALE_RELEASE_TIME: f64 = 0.04;
 
 /// The decay rate of the critically damped spring that finishes a released view:
 /// sqrt(1000 / 3), react-navigation's iOS stack spring, which rests after about 0.45 s.
@@ -1460,7 +1460,7 @@ impl StackNavigation {
     fn end_interactive_drag(&mut self, cx: &mut Cx, distance: f64, time: f64) {
         let has_paused = matches!(&self.interactive_transition,
             Some(InteractiveTransition { phase: InteractivePhase::Dragging { samples, .. }, .. })
-                if samples.last().is_some_and(|last| time - last.time > STALE_RELEASE_TIME)
+                if rested_before_release(samples, time)
         );
         self.drag_interactive_transition(cx, distance, time);
         let velocity = if has_paused { 0.0 } else { self.get_interactive_release_velocity(cx) };

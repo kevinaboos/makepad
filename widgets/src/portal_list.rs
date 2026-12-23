@@ -9,10 +9,10 @@ use {
         scroll_bar::{ScrollAxis, ScrollBar, ScrollBarAction},
         scroll_motion::{
             estimate_release_velocity, press_settles_finger_scroll, push_sample,
-            rubber_band_bounce, soften_bounce_velocity, stretch_displayed, stretch_raw,
-            CaughtFling, Fling, FrameClock, MomentumStream, ScrollSample, CATCH_PRESS_WINDOW,
-            FLING_DECEL_RATE_PER_MS, FLING_MIN_TOTAL_DELTA, PER_FRAME_TO_PER_SECOND,
-            RUBBER_BAND_TOUCH_RANGE,
+            rested_before_release, rubber_band_bounce, soften_bounce_velocity, stretch_displayed,
+            stretch_raw, CaughtFling, Fling, FrameClock, MomentumStream, ScrollSample,
+            CATCH_PRESS_WINDOW, FLING_DECEL_RATE_PER_MS, FLING_MIN_TOTAL_DELTA,
+            PER_FRAME_TO_PER_SECOND, RUBBER_BAND_TOUCH_RANGE,
         },
         widget::*,
         widget_async::CxSplashVmExt,
@@ -3856,8 +3856,11 @@ impl Widget for PortalList {
                             // Cap to a sane maximum flick speed (px/s). `flick_scroll_maximum`
                             // is a per-frame value; ×60 converts it to per-second.
                             let max_velocity = self.flick_scroll_maximum * PER_FRAME_TO_PER_SECOND;
-                            let release_velocity =
-                                release_velocity.clamp(-max_velocity, max_velocity);
+                            let release_velocity = if rested_before_release(samples, fe.time) {
+                                0.0
+                            } else {
+                                release_velocity.clamp(-max_velocity, max_velocity)
+                            };
                             // Minimum release speed (px/s) below which a lift is treated as a stop,
                             // not a fling. `flick_scroll_minimum` is per-frame; ×60 → per-second.
                             let min_velocity = self.flick_scroll_minimum * PER_FRAME_TO_PER_SECOND;
