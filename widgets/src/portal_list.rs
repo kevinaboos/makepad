@@ -9,8 +9,8 @@ use {
         scroll_bar::{ScrollAxis, ScrollBar, ScrollBarAction},
         scroll_motion::{
             estimate_release_velocity, press_settles_finger_scroll, push_sample,
-            rubber_band_bounce, soften_bounce_velocity, stretch_displayed, stretch_raw, Fling,
-            FrameClock, MomentumStream, ScrollSample, CATCH_PRESS_WINDOW, FLING_BOOST_MAX_DWELL,
+            rubber_band_bounce, soften_bounce_velocity, stretch_displayed, stretch_raw,
+            CaughtFling, Fling, FrameClock, MomentumStream, ScrollSample, CATCH_PRESS_WINDOW,
             FLING_DECEL_RATE_PER_MS, FLING_MIN_TOTAL_DELTA, PER_FRAME_TO_PER_SECOND,
             RUBBER_BAND_TOUCH_RANGE,
         },
@@ -709,10 +709,8 @@ pub struct PortalList {
     /// so presses during active scrolling count as stops rather than clicks. `None` until
     /// a finger has actually scrolled this list — see [`press_settles_finger_scroll`].
     #[rust] last_finger_scroll_time: Option<f64>,
-    /// The `(velocity, time)` of a fling the user just caught with a press. A quick
-    /// same-direction re-flick adds this speed back (fling boost), so repeated
-    /// flicks build up speed; consumed by the press's release either way.
-    #[rust] caught_fling: Option<(f64, f64)>,
+    /// The fling that the current press caught, until its finger rests or lifts.
+    #[rust] caught_fling: Option<CaughtFling>,
     /// Viewport position (`first_id`, `first_scroll`, `bounce_overshoot`) of the most
     /// recent `Scroll` action, compared at the end of each draw. Scrolling of every kind
     /// funnels through a draw, so this coalesces notification to at most one action per
@@ -3660,11 +3658,8 @@ impl Widget for PortalList {
                     // the list with an open gap at the top, and it settles on its own.
                     self.momentum = MomentumStream::Idle;
                     if let ScrollState::Flick { fling, parked, .. } = &self.scroll_state {
-                        // Remember the caught speed briefly: a quick same-direction
-                        // re-flick adds it back, so repeated flicks build up speed
-                        // the way Chrome and native scrollers allow. A hold, a tap,
-                        // or an opposite-direction flick discards it.
-                        self.caught_fling = (!parked).then_some((fling.velocity, fe.time));
+                        // A quick re-flick adds the caught speed back.
+                        self.caught_fling = (!parked).then(|| fling.caught_at(fe.time));
                         self.scroll_state = ScrollState::Stopped;
                     }
 
@@ -3753,6 +3748,11 @@ impl Widget for PortalList {
                                 Some(_) => {}
                             }
                             let new_abs = e.abs.index(vi);
+                            let old_sample = *samples.last().unwrap();
+                            push_sample(samples, new_abs, e.time);
+                            if self.caught_fling.is_some_and(|caught| caught.is_stopped(samples)) {
+                                self.caught_fling = None;
+                            }
                             // It's a scroll once it goes the tap distance along our axis, in a direction
                             // `take_over_press` lets us take, so a sloppy tap on an item still clicks it.
                             *has_traveled |= travel.index(vi).abs() >= TAP_COUNT_DISTANCE
@@ -3767,9 +3767,7 @@ impl Widget for PortalList {
                                     // and the press only keeps the key focus if we mark it again.
                                     cx.take_over_press(e.digit_id, vi, self.area, travel);
                                 } else {
-                                    // Still under threshold — track samples but don't scroll.
-                                    push_sample(samples, new_abs, e.time);
-                                    // Don't apply scroll delta yet.
+                                    // Still under threshold, so don't apply the scroll delta yet.
                                     return;
                                 }
                             }
@@ -3777,8 +3775,6 @@ impl Widget for PortalList {
                                 cx.fingers.mark_press_as_keeping_key_focus(e.digit_id);
                             }
 
-                            let old_sample = *samples.last().unwrap();
-                            push_sample(samples, new_abs, e.time);
                             // Android keeps sending moves for a still finger.
                             if new_abs != old_sample.abs {
                                 // A draw before the drag got going may have found us still at the end, so moving away
@@ -3813,7 +3809,7 @@ impl Widget for PortalList {
                         return;
                     }
                     // The press's release settles the fate of any fling it caught:
-                    // only a qualifying same-direction flick below adds it back.
+                    // only a quick re-flick below adds it back.
                     // A tap or a slow lift discards it — a catch stays a stop.
                     let caught_fling = self.caught_fling.take();
 
@@ -3889,22 +3885,10 @@ impl Widget for PortalList {
                             } else if total_delta.abs() > FLING_MIN_TOTAL_DELTA
                                 && release_velocity.abs() > min_velocity
                             {
-                                // Fling boost: a quick same-direction re-flick adds the
-                                // speed of the fling this press caught, so repeated
-                                // flicks build up speed like native scrollers allow.
-                                let release_velocity = match caught_fling {
-                                    Some((caught_velocity, caught_at))
-                                        if caught_velocity * release_velocity > 0.0
-                                            && fe.time - caught_at
-                                                < FLING_BOOST_MAX_DWELL =>
-                                    {
-                                        (release_velocity + caught_velocity)
-                                            .clamp(-max_velocity, max_velocity)
-                                    }
-                                    _ => release_velocity,
-                                };
                                 self.scroll_state = ScrollState::Flick {
-                                    fling: Fling::new(release_velocity, self.fling_decel),
+                                    fling: Fling::new_boosted(
+                                        release_velocity, caught_fling, fe.time, max_velocity, self.fling_decel,
+                                    ),
                                     next_frame: cx.new_next_frame(),
                                     parked: false,
                                 };

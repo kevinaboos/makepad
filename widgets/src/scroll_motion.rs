@@ -146,10 +146,20 @@ pub const FLING_MIN_SAMPLE_SPAN: f64 = 0.01;
 pub const FLING_VELOCITY_SPAN: f64 = 0.04;
 
 /// How recently a fling must have been caught for a same-direction re-flick to
-/// add the caught speed back (the "fling boost" that lets repeated flicks build
-/// up speed, as Chrome on Android does). Measured from the catching touch to the
-/// lift that re-flicks; holding longer is a deliberate stop.
+/// add the caught speed back (see [`CaughtFling`]). Measured from the catching
+/// touch to the lift that re-flicks; holding longer is a deliberate stop.
 pub const FLING_BOOST_MAX_DWELL: f64 = 0.4;
+
+/// How much of the caught speed a re-flick gets back depends on how fast it is,
+/// relative to the swipe before it: nothing up to [`FLING_BOOST_START`], as a much
+/// slower swipe is meant to slow the content down, and all of it from
+/// [`FLING_BOOST_FULL`] on, as quick flicks in a row are never quite the same.
+pub const FLING_BOOST_START: f64 = 1.0 / 3.0;
+pub const FLING_BOOST_FULL: f64 = 2.0 / 3.0;
+
+/// A re-flick is measured against at least this speed (px/s), so slow swipes in a
+/// row don't speed each other up.
+pub const FLING_BOOST_MIN_REFERENCE: f64 = 1_500.0;
 
 /// The minimum total travel (pixels) across the retained samples for a release to count as a
 /// fling. Filters out taps and micro-jitters.
@@ -496,6 +506,40 @@ pub fn estimate_release_velocity(samples: &[ScrollSample]) -> (f64, f64) {
     (release_velocity, total_delta)
 }
 
+/// A fling that a press caught. If that finger flicks the content on right away, the
+/// new fling adds this one's speed (the "fling boost"), so repeated flicks build up
+/// speed, as they do in Chrome on Android. A finger that rests, turns back, or swipes
+/// slowly meant to stop the fling, so then the content only goes as fast as the finger.
+#[derive(Clone, Copy, Debug)]
+pub struct CaughtFling {
+    /// The fling's velocity when it was caught, in pixels per second.
+    velocity: f64,
+    /// See [`Fling::swipe_velocity`].
+    swipe_velocity: f64,
+    /// When it was caught.
+    time: f64,
+}
+
+impl CaughtFling {
+    /// Whether the finger that caught the fling has since come to rest or turned back,
+    /// going by its recent `samples`. It gets [`FLING_SAMPLE_MAX_AGE`] to get going.
+    pub fn is_stopped(&self, samples: &[ScrollSample]) -> bool {
+        let (Some(first), Some(last)) = (samples.first(), samples.last()) else { return false };
+        last.time - self.time > FLING_SAMPLE_MAX_AGE
+            && (last.abs - first.abs) * self.velocity.signum() < FLING_MIN_TOTAL_DELTA
+    }
+
+    /// How much of its velocity a swipe released at `release_velocity` and `time` gets back.
+    fn get_boost(&self, release_velocity: f64, time: f64) -> f64 {
+        if release_velocity * self.velocity <= 0.0 || time - self.time >= FLING_BOOST_MAX_DWELL {
+            return 0.0;
+        }
+        let ratio = release_velocity.abs() / self.swipe_velocity.abs().max(FLING_BOOST_MIN_REFERENCE);
+        let share = (ratio - FLING_BOOST_START) / (FLING_BOOST_FULL - FLING_BOOST_START);
+        self.velocity * share.clamp(0.0, 1.0)
+    }
+}
+
 /// One kinetic-scroll animation along a single scroll axis, stepped per frame so the
 /// motion is smooth and frame-rate-independent. The curve is the platform's native one:
 /// Android's fling spline, or exponentially decaying velocity everywhere else.
@@ -509,6 +553,8 @@ pub fn estimate_release_velocity(samples: &[ScrollSample]) -> (f64, f64) {
 pub struct Fling {
     /// Current velocity in pixels per second.
     pub velocity: f64,
+    /// The velocity of the swipe that launched this fling, without any boost.
+    swipe_velocity: f64,
     /// Per-millisecond velocity decay factor applied each step (exponential model only).
     decay_rate_per_ms: f64,
     /// Whether this fling may overscroll into the pulldown bounce (touch-drag) or clips at the
@@ -546,6 +592,7 @@ impl Fling {
         };
         Self {
             velocity,
+            swipe_velocity: velocity,
             decay_rate_per_ms,
             overscroll: true,
             last_time: 0.0,
@@ -555,6 +602,25 @@ impl Fling {
             spline_duration,
             spline_emitted: 0.0,
         }
+    }
+
+    /// A touch-drag flick released at `release_velocity` px/s and `time`, sped up by the
+    /// fling that its press caught, if any (see [`CaughtFling`]), but not past `max_velocity`.
+    pub fn new_boosted(
+        release_velocity: f64,
+        caught_fling: Option<CaughtFling>,
+        time: f64,
+        max_velocity: f64,
+        decay_rate_per_ms: f64,
+    ) -> Self {
+        let boost = caught_fling.map_or(0.0, |caught| caught.get_boost(release_velocity, time));
+        let velocity = (release_velocity + boost).clamp(-max_velocity, max_velocity);
+        Self { swipe_velocity: release_velocity, ..Self::new(velocity, decay_rate_per_ms) }
+    }
+
+    /// Remembers this fling's speed for a press that catches it at `time`.
+    pub fn caught_at(&self, time: f64) -> CaughtFling {
+        CaughtFling { velocity: self.velocity, swipe_velocity: self.swipe_velocity, time }
     }
 
     /// Whether this fling may overscroll into the pulldown bounce.
