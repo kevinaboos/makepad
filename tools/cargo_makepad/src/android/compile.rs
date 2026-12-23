@@ -666,6 +666,8 @@ fn rust_build(
         if let AndroidTarget::armv7 = android_target {
             existing_rustflags.insert_str(0, "-C target-feature=+neon ");
         }
+        // The NDK's own build systems add this too: crash reports use it to name the exact library.
+        existing_rustflags.insert_str(0, "-C link-arg=-Wl,--build-id=sha1 ");
         let rustflags = compose_android_rustflags(
             Some(&existing_rustflags),
             &cfg_flag,
@@ -1405,14 +1407,15 @@ fn resolve_ndk_prebuilt_root(
 
 /// NDK host-prebuilt `llvm-readelf` path (`.exe` on Windows).
 fn llvm_readelf_path(ndk_prebuilt_root: &Path) -> Option<PathBuf> {
+    llvm_tool_path(ndk_prebuilt_root, "llvm-readelf")
+}
+
+/// Path of one of the NDK's host-prebuilt LLVM tools (`.exe` on Windows).
+fn llvm_tool_path(ndk_prebuilt_root: &Path, name: &str) -> Option<PathBuf> {
     let bin = ndk_prebuilt_root.join("bin");
-    for name in ["llvm-readelf", "llvm-readelf.exe"] {
-        let candidate = bin.join(name);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
+    [bin.join(name), bin.join(format!("{name}.exe"))]
+        .into_iter()
+        .find(|path| path.is_file())
 }
 
 /// Scan an ELF shared library for NEEDED entries using the NDK's llvm-readelf,
@@ -1973,6 +1976,7 @@ fn sign_apk(sdk_dir: &Path, build_paths: &BuildPaths, urls: &AndroidSDKUrls) -> 
 struct AabPaths {
     staged_assets_dir: PathBuf,
     staged_libs_dir: PathBuf,
+    staged_symbols_dir: PathBuf,
     compiled_res_zip: PathBuf,
     proto_apk: PathBuf,
     base_module_dir: PathBuf,
@@ -1992,6 +1996,7 @@ fn prepare_aab_paths(build_crate: &str, app_label: &str) -> Result<AabPaths, Str
 
     let staged_assets_dir = aab_dir.join("assets");
     let staged_libs_dir = aab_dir.join("lib");
+    let staged_symbols_dir = aab_dir.join("symbols");
     let compiled_res_zip = aab_dir.join("compiled_res.zip");
     let proto_apk = aab_dir.join("base_proto.apk");
     let base_module_dir = aab_dir.join("base");
@@ -2004,6 +2009,7 @@ fn prepare_aab_paths(build_crate: &str, app_label: &str) -> Result<AabPaths, Str
     Ok(AabPaths {
         staged_assets_dir,
         staged_libs_dir,
+        staged_symbols_dir,
         compiled_res_zip,
         proto_apk,
         base_module_dir,
@@ -2272,6 +2278,59 @@ fn stage_aab_native_libs(
     Ok(build_dir.unwrap())
 }
 
+/// Moves the symbols of the app's library out of the copies that get shipped. Returns the bundletool
+/// arguments that add them to the bundle's metadata.
+///
+/// Google Play uses them to show function names in crash reports, and users don't download them.
+/// This matches Android's Gradle plugin with `debugSymbolLevel = "SYMBOL_TABLE"`.
+fn split_aab_native_symbols(
+    sdk_dir: &Path,
+    host_os: HostOs,
+    libs_root: &Path,
+    symbols_root: &Path,
+    android_targets: &[AndroidTarget],
+    urls: &AndroidSDKUrls,
+) -> Result<Vec<String>, String> {
+    let (_ndk_version, ndk_prebuilt_root) =
+        resolve_ndk_prebuilt_root(sdk_dir, host_os, urls.ndk_version_full)?;
+    let (Some(readelf), Some(objcopy), Some(strip)) = (
+        llvm_tool_path(&ndk_prebuilt_root, "llvm-readelf"),
+        llvm_tool_path(&ndk_prebuilt_root, "llvm-objcopy"),
+        llvm_tool_path(&ndk_prebuilt_root, "llvm-strip"),
+    ) else {
+        return Ok(Vec::new());
+    };
+
+    let cwd = std::env::current_dir().unwrap();
+    let mut metadata_args = Vec::new();
+    for android_target in android_targets {
+        let abi = android_target.abi_identifier();
+        let lib = libs_root.join(abi).join("libmakepad.so");
+        let lib_str = lib.to_str().unwrap();
+        let sections = shell_env_cap(&[], &cwd, readelf.to_str().unwrap(), &["-S", "-W", lib_str])?;
+        if !sections.contains(" .symtab ") {
+            println!("NOTE: this build's profile strips the symbols, so Google Play can't show function names in crash reports. With `strip = \"debuginfo\"`, they go into the bundle, but not into what users download.");
+            break;
+        }
+
+        mkdir(&symbols_root.join(abi))?;
+        let symbols = symbols_root.join(abi).join("libmakepad.so.sym");
+        shell_env_cap(
+            &[],
+            &cwd,
+            objcopy.to_str().unwrap(),
+            &["--strip-debug", lib_str, symbols.to_str().unwrap()],
+        )?;
+        shell_env_cap(&[], &cwd, strip.to_str().unwrap(), &["--strip-unneeded", lib_str])?;
+        println!("  Added symbols for Google Play's crash reports (for {abi})");
+        metadata_args.push(format!(
+            "--metadata-file=com.android.tools.build.debugsymbols/{abi}/libmakepad.so.sym:{}",
+            symbols.display()
+        ));
+    }
+    Ok(metadata_args)
+}
+
 fn aapt2_compile_resources(
     sdk_dir: &Path,
     res_dir: &Path,
@@ -2420,6 +2479,7 @@ fn assemble_aab_base_module(
 fn run_bundletool_build_bundle(
     sdk_dir: &Path,
     base_zip: &Path,
+    metadata_args: &[String],
     aab_path: &Path,
 ) -> Result<(), String> {
     let java_home = sdk_dir.join("openjdk");
@@ -2436,17 +2496,19 @@ fn run_bundletool_build_bundle(
     let cwd = std::env::current_dir().unwrap();
     let modules_arg = format!("--modules={}", base_zip.display());
     let output_arg = format!("--output={}", aab_path.display());
+    let mut args = vec![
+        "-jar",
+        bundletool.to_str().unwrap(),
+        "build-bundle",
+        &modules_arg,
+        &output_arg,
+    ];
+    args.extend(metadata_args.iter().map(String::as_str));
     shell_env_cap(
         &[("JAVA_HOME", java_home.to_str().unwrap())],
         &cwd,
         java_home.join("bin/java").to_str().unwrap(),
-        &[
-            "-jar",
-            bundletool.to_str().unwrap(),
-            "build-bundle",
-            &modules_arg,
-            &output_arg,
-        ],
+        &args,
     )?;
     Ok(())
 }
@@ -2614,6 +2676,14 @@ pub fn build_aab(
         variant,
         urls,
     )?;
+    let metadata_args = split_aab_native_symbols(
+        sdk_dir,
+        host_os,
+        &aab_paths.staged_libs_dir,
+        &aab_paths.staged_symbols_dir,
+        android_targets,
+        urls,
+    )?;
 
     // Stage assets (mirrors `add_resources` / `add_assets_dir_to_apk` / font logic).
     stage_aab_assets(
@@ -2666,7 +2736,12 @@ pub fn build_aab(
     )?;
 
     // bundletool build-bundle
-    run_bundletool_build_bundle(sdk_dir, &aab_paths.base_module_zip, &aab_paths.dst_aab)?;
+    run_bundletool_build_bundle(
+        sdk_dir,
+        &aab_paths.base_module_zip,
+        &metadata_args,
+        &aab_paths.dst_aab,
+    )?;
 
     // Sign with jarsigner if a keystore was provided (or default).
     if let Some(opts) = &signing {
