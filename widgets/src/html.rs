@@ -802,7 +802,7 @@ impl Html {
         text_after_run_cache: &RefCell<TextAfterRunCache>,
     ) -> bool {
         if let Some(text) = node.text() {
-            if tf.table_num_columns > 0 && node.text_is_all_ws() {
+            if tf.is_between_table_cells() && node.text_is_all_ws() {
                 return false;
             }
             // A run after a code block's line breaks starts a new line, which line breaking needs to know.

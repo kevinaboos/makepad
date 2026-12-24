@@ -951,6 +951,8 @@ pub struct TextFlow {
     table_cell_layout: Layout,
     #[rust]
     pub table_num_columns: usize,
+    #[rust]
+    is_in_table_cell: bool,
     /// Horizontal text alignment applied by the layouter within the
     /// currently active table cell. Set by `begin_table_cell`, cleared
     /// by `end_table_cell`. Outside a cell it is always 0.0 (left).
@@ -1745,6 +1747,7 @@ impl TextFlow {
         self.mark_as_line_start();
         self.clear_line_break_after();
         self.table_num_columns = 0;
+        self.is_in_table_cell = false;
         self.in_table_header = false;
         self.table_row_cell_rects.clear();
         self.table_row_is_header = false;
@@ -2594,6 +2597,7 @@ impl TextFlow {
             return;
         }
         self.table_num_columns = num_columns;
+        self.is_in_table_cell = false;
         self.table_is_first_row = true;
         if self.max_lines > 0 {
             self.open_table_rows.push(None);
@@ -2703,6 +2707,11 @@ impl TextFlow {
         self.table_is_first_row = false;
     }
 
+    /// Whether we're between the cells of a table, where white space isn't content.
+    pub(crate) fn is_between_table_cells(&self) -> bool {
+        self.table_num_columns > 0 && !self.is_in_table_cell
+    }
+
     /// Begin a table cell with horizontal alignment of its contents.
     ///
     /// `align_x` follows `Layout::align.x` semantics: 0.0 = left, 0.5 = center,
@@ -2735,6 +2744,7 @@ impl TextFlow {
             self.last_row_y = f64::NAN;
         }
         self.mark_as_line_start();
+        self.is_in_table_cell = true;
         self.cell_text_align_x = align_x;
         self.is_at_block_start = true;
     }
@@ -2748,6 +2758,7 @@ impl TextFlow {
         if let Some(Some(row)) = self.open_table_rows.last_mut() {
             row.max_lines_drawn = row.max_lines_drawn.max(self.lines_drawn);
         }
+        self.is_in_table_cell = false;
         self.cell_text_align_x = 0.0;
         // Drop any trailing block margin inside the cell; the cell itself counts as content.
         self.pending_block_margin = 0.0;

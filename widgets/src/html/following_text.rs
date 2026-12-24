@@ -402,7 +402,6 @@ fn find_line_break_after_run(
         doc,
         node_index,
         inputs.stacks.reborrow(),
-        inputs.is_in_table,
         |template| tf.has_template(template),
     )
     .find_text_after_run(line_break_before);
@@ -454,7 +453,6 @@ fn find_line_break_after_run(
                 doc,
                 node_index,
                 inputs.stacks.reborrow(),
-                inputs.is_in_table,
                 |template| tf.has_template(template),
             );
             for run in &text_after.runs_in_glue {
@@ -727,7 +725,6 @@ struct RunInGlue {
 struct TextAfterRunInputs<'a> {
     line_break_before_run: PrecedingContext,
     stacks: StyleStacks<'a>,
-    is_in_table: bool,
     font_family_generation: u64,
 }
 
@@ -747,7 +744,6 @@ impl<'a> TextAfterRunInputs<'a> {
                 font_sizes: FontSizes::Borrowed(&tf.font_sizes),
                 fixed_font_size_scale: tf.fixed_font_size_scale,
             },
-            is_in_table: tf.table_num_columns > 0,
             // We read this before measuring, since measuring can load a fallback font and change it.
             font_family_generation: cx.fonts.borrow().font_family_generation(),
         }
@@ -861,8 +857,7 @@ fn find_following_room(
     // `tf` holds the run's own until then.
     let mut is_after_code_line_break = tf.has_pending_code_line_breaks();
     let has_template = |template| tf.has_template(template);
-    let mut following_text =
-        FollowingText::new(doc, node_index, inputs.stacks.reborrow(), inputs.is_in_table, has_template);
+    let mut following_text = FollowingText::new(doc, node_index, inputs.stacks.reborrow(), has_template);
     let box_insets = TextAfterRunStyles::new(tf).box_insets;
     // The room the rest of the line takes so far, and up to the end of its last visible grapheme.
     let mut width_in_lpxs = 0.0;
@@ -980,7 +975,7 @@ fn find_following_room(
             }
             let mut stacks = following_text.stacks;
             stacks.bold = stacks.bold.saturating_sub(1);
-            following_text = FollowingText::new(doc, line_end_index, stacks, inputs.is_in_table, has_template);
+            following_text = FollowingText::new(doc, line_end_index, stacks, has_template);
             line_break_before = PrecedingContext::PARAGRAPH_START;
             is_after_code_line_break = false;
             piece_index = 0;
@@ -1195,7 +1190,6 @@ struct FollowingText<'a, F> {
     doc: &'a HtmlDoc,
     node: HtmlWalker<'a>,
     stacks: StyleStacks<'a>,
-    is_in_table: bool,
     has_template: F,
     custom_element_text: Option<CustomElementText>,
     pieces: SmallVec<[TextPiece; 4]>,
@@ -1209,12 +1203,11 @@ struct FollowingText<'a, F> {
 
 impl<'a, F: Fn(LiveId) -> bool> FollowingText<'a, F> {
     /// Starts reading the text at `node_index` in `doc`.
-    fn new(doc: &'a HtmlDoc, node_index: usize, stacks: StyleStacks<'a>, is_in_table: bool, has_template: F) -> Self {
+    fn new(doc: &'a HtmlDoc, node_index: usize, stacks: StyleStacks<'a>, has_template: F) -> Self {
         Self {
             doc,
             node: doc.new_walker_with_index(node_index),
             stacks,
-            is_in_table,
             has_template,
             custom_element_text: None,
             pieces: SmallVec::new(),
@@ -1414,9 +1407,8 @@ impl<'a, F: Fn(LiveId) -> bool> FollowingText<'a, F> {
             let index = self.node.index;
             self.node.index += 1;
             match &nodes[index] {
-                &HtmlNode::Text { start, end, all_ws } => {
-                    // Html doesn't draw white space in tables.
-                    if start != end && !(self.is_in_table && all_ws) {
+                &HtmlNode::Text { start, end, .. } => {
+                    if start != end {
                         self.pieces.push(TextPiece {
                             start_byte: start,
                             end_byte: end,
@@ -1541,7 +1533,7 @@ mod tests {
             .expect("fixture must contain the run");
         let mut line_break_before = PrecedingContext::PARAGRAPH_START;
         line_break_before.append(run);
-        FollowingText::new(doc, index, stacks, false, has_test_template).find_text_after_run(line_break_before)
+        FollowingText::new(doc, index, stacks, has_test_template).find_text_after_run(line_break_before)
     }
 
     #[test]
@@ -1698,12 +1690,12 @@ mod tests {
     #[test]
     fn lookahead_reads_only_as_far_as_the_rules_do() {
         let doc = parse_html("x<b>abcd</b><i>efgh</i>ij", &mut None, InternLiveId::No);
-        let mut following_text = FollowingText::new(&doc, 1, get_plain_stacks(), false, has_test_template);
+        let mut following_text = FollowingText::new(&doc, 1, get_plain_stacks(), has_test_template);
         assert_eq!(following_text.get_line_break_after(0), build_following_context("abcdefghij"));
         assert_eq!(following_text.pieces.len(), 1);
         // Shorter pieces chain into the ones after them.
         let doc = parse_html("x<b>a</b><i>b</i>cd", &mut None, InternLiveId::No);
-        let mut following_text = FollowingText::new(&doc, 1, get_plain_stacks(), false, has_test_template);
+        let mut following_text = FollowingText::new(&doc, 1, get_plain_stacks(), has_test_template);
         assert_eq!(following_text.get_line_break_after(0), build_following_context("abcd"));
         assert_eq!(following_text.pieces.len(), 3);
     }
