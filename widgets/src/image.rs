@@ -423,13 +423,15 @@ impl Widget for Image {
                     {
                         let loading_size = self.async_image_size;
                         // see if we can load from cache
-                        if self.load_image_from_cache(cx, image_path, 0) {
-                            // Record which async load produced the texture, so a later
-                            // load for a different key knows it is stale.
-                            self.texture_async_source = Some(image_path.to_path_buf());
+                        if !self.load_image_from_cache(cx, image_path, 0) {
+                            self.cancel_async_load(cx);
+                            continue;
                         }
                         self.async_image_size = None;
                         self.async_image_path = None;
+                        // Record which async load produced the texture, so a later
+                        // load for a different key knows it is stale.
+                        self.texture_async_source = Some(image_path.to_path_buf());
                         // A decode with fewer pixels (for another image showing this one) can land
                         // before ours does, so we show that one while we keep waiting for ours.
                         let drawn_size = self.encoded_image.as_ref()
@@ -774,9 +776,7 @@ impl Image {
         }
         // Stop waiting for one that failed in the meantime.
         if self.async_image_path.as_deref().is_some_and(|image_path| get_decode_failure(cx, image_path).is_some()) {
-            self.async_image_size = None;
-            self.async_image_path = None;
-            self.animator_play(cx, ids!(async_load.off));
+            self.cancel_async_load(cx);
         }
         // A decode of the image that's loading (just with fewer pixels) is drawn like any other,
         // so an animation keeps playing while it waits for a bigger decode.
