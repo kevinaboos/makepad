@@ -2672,6 +2672,14 @@ impl TextFlow {
         }
     }
 
+    /// Starts a new line for a block without margins, like a `<div>`, which goes right below like a wrapped line.
+    pub fn new_line_for_plain_block(&mut self, cx: &mut Cx2d) {
+        if !self.first_thing_on_a_line {
+            let wrap_spacing = cx.turtle().wrap_spacing();
+            self.new_line_collapsed_with_spacing(cx, wrap_spacing);
+        }
+    }
+
     pub fn sep(&mut self, cx: &mut Cx2d) {
         if self.content_truncated {
             return;
@@ -2739,6 +2747,32 @@ impl TextFlow {
         self.in_table_header = false;
         self.end_block_box(cx, self.table_walk);
         self.last_line_free_space = None;
+        if self.selectable {
+            self.selection_tracker.push_newline();
+        }
+    }
+
+    /// Begins a table's caption, which goes above its rows, and lines up with the text in its first column.
+    pub fn begin_table_caption(&mut self, cx: &mut Cx2d) {
+        if self.skip_block_if_cut() {
+            return;
+        }
+        cx.begin_turtle(Walk::fill_fit(), self.table_cell_layout);
+        self.mark_as_line_start();
+        // White space is content here, unlike between the cells.
+        self.is_in_table_cell = true;
+        self.is_at_block_start = true;
+    }
+
+    pub fn end_table_caption(&mut self, cx: &mut Cx2d) {
+        if self.skip_end_of_skipped_block() {
+            return;
+        }
+        cx.end_turtle();
+        self.is_in_table_cell = false;
+        // Drop any trailing block margin inside the caption; the caption itself counts as content.
+        self.pending_block_margin = 0.0;
+        self.is_at_block_start = false;
         if self.selectable {
             self.selection_tracker.push_newline();
         }
