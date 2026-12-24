@@ -468,9 +468,52 @@ class MakepadSurface
         return mInputMode;
     }
 
-    // Whether a physical keyboard's Enter key submits a multiline text field instead of adding a line.
-    boolean submitsOnEnter() {
-        return mSubmitOnEnter;
+    // Whether this Enter key adds a line to the text instead of submitting it.
+    // In a multiline text field, an on-screen Enter key always does, but a physical one works like on a computer.
+    boolean addsLine(KeyEvent enter) {
+        if (!mIsMultiline) {
+            return false;
+        }
+        InputDevice device = enter.getDevice();
+        boolean isPhysical = device != null && !device.isVirtual();
+        boolean submits = enter.isCtrlPressed() || (mSubmitOnEnter && enter.hasNoModifiers());
+        return !(isPhysical && submits);
+    }
+
+    // Whether we took the physical Escape key that's being pressed before the keyboard app could get it.
+    private boolean mTookEscape = false;
+    // The last physical Enter key that was pressed, if it's meant to submit the text.
+    private KeyEvent mSubmittingEnter = null;
+
+    // The keyboard app gets a physical key after this, but before `onKey`, and it doesn't always pass the key on.
+    @Override
+    public boolean onKeyPreIme(int keyCode, KeyEvent event) {
+        boolean isDown = event.getAction() == KeyEvent.ACTION_DOWN;
+        // Gboard uses Escape to hide its on-screen keyboard, which our focused text field would then show again.
+        // So we take Escape first, unless the keyboard app is composing text, where Escape dismisses its suggestions.
+        if (keyCode == KeyEvent.KEYCODE_ESCAPE) {
+            if (isDown && event.getRepeatCount() == 0) {
+                mTookEscape = BaseInputConnection.getComposingSpanStart(mEditable) < 0;
+            }
+            if (mTookEscape) {
+                return onKey(this, keyCode, event);
+            }
+        }
+        // Gboard types a line break for Enter unless its on-screen keyboard is shown, so we remember here what the key is for.
+        // We can't submit the text yet, since the letters typed before it may still be on their way.
+        if (isDown && (keyCode == KeyEvent.KEYCODE_ENTER || keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER)) {
+            mSubmittingEnter = addsLine(event) ? null : event;
+        }
+        return super.onKeyPreIme(keyCode, event);
+    }
+
+    // If the keyboard app is typing a line break for a physical Enter key that's meant to submit the text, returns that key.
+    KeyEvent takeSubmittingEnter() {
+        KeyEvent enter = mSubmittingEnter;
+        mSubmittingEnter = null;
+        // The keyboard app used an older one for something else, such as picking a suggestion.
+        boolean isRecent = enter != null && SystemClock.uptimeMillis() - enter.getEventTime() < 1000;
+        return isRecent ? enter : null;
     }
 
     boolean isMultiline() {
@@ -666,6 +709,10 @@ class MakepadSurface
         // Neither is Tab, which moves to the next text field.
         boolean isReturn = keyCode == KeyEvent.KEYCODE_ENTER || keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER;
         boolean isTab = keyCode == KeyEvent.KEYCODE_TAB;
+        if (event.getAction() == KeyEvent.ACTION_DOWN && isReturn) {
+            // The keyboard app passed this key on, so if it types a line break now, that's from its on-screen Enter key.
+            mSubmittingEnter = null;
+        }
         if (event.getAction() != KeyEvent.ACTION_UP && !isReturn && !isTab) {
             int character = event.getUnicodeChar();
             if (character == 0) {

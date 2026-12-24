@@ -8,7 +8,6 @@ import android.os.Build;
 import android.text.Editable;
 import android.text.Selection;
 import android.text.TextUtils;
-import android.view.InputDevice;
 import android.view.KeyEvent;
 import android.view.inputmethod.BaseInputConnection;
 import android.view.inputmethod.CompletionInfo;
@@ -118,6 +117,16 @@ public class MakepadInputConnection extends BaseInputConnection {
         notifyRustOfTextState();
     }
 
+    // Reports the text changes of a batch edit so far, such that a key that comes after them can't overtake them.
+    // For example, a keyboard app may correct the last word and then submit the text in the same batch edit.
+    private void notifyPendingStateChange() {
+        if (mPendingStateNotification) {
+            mPendingStateNotification = false;
+            notifyImeOfSelectionUpdate();
+            notifyRustOfTextState();
+        }
+    }
+
     private boolean isTextKey(KeyEvent event) {
         return event.getUnicodeChar() != 0
             && !event.isCtrlPressed()
@@ -134,18 +143,6 @@ public class MakepadInputConnection extends BaseInputConnection {
             || keyCode == KeyEvent.KEYCODE_PAGE_UP
             || keyCode == KeyEvent.KEYCODE_PAGE_DOWN
             || keyCode == KeyEvent.KEYCODE_TAB;
-    }
-
-    // Whether this Enter key adds a line to the text instead of submitting it.
-    // In a multiline text field, an on-screen Enter key always does, but a physical one works like on a computer.
-    private boolean addsLine(KeyEvent enter) {
-        if (!mSurface.isMultiline()) {
-            return false;
-        }
-        InputDevice device = enter.getDevice();
-        boolean isPhysical = device != null && !device.isVirtual();
-        boolean submits = enter.isCtrlPressed() || (mSurface.submitsOnEnter() && enter.hasNoModifiers());
-        return !(isPhysical && submits);
     }
 
     // Clear sent buffer (e.g., after applying genuine Rust update)
@@ -222,9 +219,8 @@ public class MakepadInputConnection extends BaseInputConnection {
             mBatchEditNestCount--;
         }
         // Notify Rust when batch edit completes
-        if (mBatchEditNestCount == 0 && mPendingStateNotification) {
-            mPendingStateNotification = false;
-            notifyStateChanged();
+        if (mBatchEditNestCount == 0) {
+            notifyPendingStateChange();
         }
         return mBatchEditNestCount > 0;
     }
@@ -438,8 +434,17 @@ public class MakepadInputConnection extends BaseInputConnection {
     public boolean commitText(CharSequence text, int newCursorPosition) {
         // Some keyboard apps type their Tab key as a character instead of sending a key event.
         if (TextUtils.equals(text, "\t")) {
+            notifyPendingStateChange();
             MakepadNative.surfaceOnKeyDown(KeyEvent.KEYCODE_TAB, 0, false);
             MakepadNative.surfaceOnKeyUp(KeyEvent.KEYCODE_TAB, 0);
+            return true;
+        }
+        // Some also do that with a physical Enter key, even if it's meant to submit the text.
+        KeyEvent enter = TextUtils.equals(text, "\n") ? mSurface.takeSubmittingEnter() : null;
+        if (enter != null) {
+            notifyPendingStateChange();
+            MakepadNative.surfaceOnKeyDown(enter.getKeyCode(), enter.getMetaState(), enter.getRepeatCount() > 0);
+            MakepadNative.surfaceOnKeyUp(enter.getKeyCode(), enter.getMetaState());
             return true;
         }
 
@@ -780,13 +785,14 @@ public class MakepadInputConnection extends BaseInputConnection {
         int action = event.getAction();
         int keyCode = event.getKeyCode();
         boolean isEnter = keyCode == KeyEvent.KEYCODE_ENTER || keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER;
-        if (isEnter && action == KeyEvent.ACTION_DOWN && addsLine(event)) {
+        if (isEnter && action == KeyEvent.ACTION_DOWN && mSurface.addsLine(event)) {
             // Some IMEs send sendKeyEvent(ENTER) instead of commitText("\n").
             // commitText ensures proper notification to Rust via ImeTextState.
             return commitText("\n", 1);
         }
 
         if (isNavigationKey(keyCode) || isEnter) {
+            notifyPendingStateChange();
             int metaState = event.getMetaState();
             if (action == KeyEvent.ACTION_DOWN) {
                 MakepadNative.surfaceOnKeyDown(keyCode, metaState, event.getRepeatCount() > 0);
@@ -865,6 +871,8 @@ public class MakepadInputConnection extends BaseInputConnection {
             // single-line fields so accepting the action never inserts text.
             actionCode = EditorInfo.IME_ACTION_DONE;
         }
+
+        notifyPendingStateChange();
 
         // Notify Rust about the editor action
         // For single-line inputs, this should trigger TextInputAction::Returned
