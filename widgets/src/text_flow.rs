@@ -338,6 +338,23 @@ impl DrawFlowBlock {
     }
 }
 
+/// Whether text with this color has the contrast to `background` that the web's accessibility guidelines (WCAG) ask for.
+fn is_readable(color: Vec4f, background: Vec4f) -> bool {
+    get_contrast(color, background) >= 4.5
+}
+
+/// Returns the contrast ratio of two colors, as WCAG defines it: from 1 for the same color to 21 for black and white.
+fn get_contrast(color: Vec4f, other_color: Vec4f) -> f32 {
+    let get_luminance = |color: Vec4f| {
+        let to_linear = |channel: f32| {
+            if channel <= 0.04045 { channel / 12.92 } else { ((channel + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * to_linear(color.x) + 0.7152 * to_linear(color.y) + 0.0722 * to_linear(color.z)
+    };
+    let (luminance, other_luminance) = (get_luminance(color), get_luminance(other_color));
+    (luminance.max(other_luminance) + 0.05) / (luminance.min(other_luminance) + 0.05)
+}
+
 /// The box that inline code or a mark draws around each of its runs.
 #[derive(Clone, Copy)]
 struct InlineBox {
@@ -853,6 +870,13 @@ pub struct TextFlow {
     /// like a link.
     #[rust]
     pub mark_font_colors: SmallVec<[Vec4f; 2]>,
+    /// The length of `font_colors` after each `push_fixed_font_color`.
+    #[rust]
+    fixed_font_color_lens: SmallVec<[usize; 4]>,
+    /// The background colors that the document picked for the text we draw now, like a span's.
+    /// Text gets another color there if its own is hard to read on it and isn't fixed.
+    #[rust]
+    pub text_backgrounds: SmallVec<[Vec4f; 2]>,
     #[rust]
     pub bold: StackCounter,
     #[rust]
@@ -1852,6 +1876,8 @@ impl TextFlow {
         self.y_shift_scales.clear();
         self.font_colors.clear();
         self.mark_font_colors.clear();
+        self.fixed_font_color_lens.clear();
+        self.text_backgrounds.clear();
         self.area_stack.clear();
         self.html_label = None;
         self.open_widgets.clear();
@@ -3665,15 +3691,45 @@ impl TextFlow {
         }
     }
 
+    /// Pushes a color onto `font_colors` that the document picked itself, like a span's.
+    ///
+    /// Text keeps it on any of the `text_backgrounds`, even if it's hard to read there.
+    pub fn push_fixed_font_color(&mut self, color: Vec4f) {
+        self.font_colors.push(color);
+        self.fixed_font_color_lens.push(self.font_colors.len());
+    }
+
+    /// Undoes `push_fixed_font_color`.
+    pub fn pop_fixed_font_color(&mut self) {
+        self.fixed_font_color_lens.pop();
+        self.font_colors.pop();
+    }
+
     /// Returns the color of the runs we draw now: their own, or for marked text, the one it has in a mark
     /// (see `mark_font_colors`), or else `mark_text_color` when it has none of its own.
+    ///
+    /// On one of the `text_backgrounds`, that's a readable color instead if their own isn't.
     fn get_run_color(&self) -> Vec4f {
         let is_marked = self.mark.value() > 0;
-        match (self.mark_font_colors.last(), self.font_colors.last()) {
+        let color = match (self.mark_font_colors.last(), self.font_colors.last()) {
             (Some(color), _) if is_marked => *color,
             (_, Some(color)) => *color,
             (_, None) if is_marked => self.mark_text_color.unwrap_or(self.font_color),
             (_, None) => self.font_color,
+        };
+        let is_fixed = self.fixed_font_color_lens.last() == Some(&self.font_colors.len());
+        match self.text_backgrounds.last() {
+            // We don't know what's behind a translucent background.
+            Some(background) if !is_marked && !is_fixed && background.w == 1.0 => {
+                // The text colors for marks suit most light backgrounds, and white or black is readable on any.
+                let (white, black) = (vec4f(1.0, 1.0, 1.0, 1.0), vec4f(0.0, 0.0, 0.0, 1.0));
+                [Some(color), self.mark_font_colors.last().copied(), self.mark_text_color, Some(white), Some(black)]
+                    .into_iter()
+                    .flatten()
+                    .find(|color| is_readable(*color, *background))
+                    .unwrap_or(color)
+            }
+            _ => color,
         }
     }
 
