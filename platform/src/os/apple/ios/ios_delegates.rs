@@ -1121,19 +1121,6 @@ pub fn define_textfield_delegate() -> *const Class {
     extern "C" fn keyboard_did_hide(_: &Object, _: Sel, _notif: ObjcId) {}
     extern "C" fn keyboard_will_show(_: &Object, _: Sel, _notif: ObjcId) {}
     extern "C" fn keyboard_did_show(_: &Object, _: Sel, _notif: ObjcId) {}
-    extern "C" fn input_mode_did_change(_: &Object, _: Sel, _notif: ObjcId) {
-        // When keyboard language changes, reload input views so iOS re-queries
-        // autocorrectionType (which dynamically checks CJK vs non-CJK).
-        // Extract the view pointer first; reloadInputViews can trigger
-        // synchronous UIKit callbacks that re-enter IOS_APP.
-        let view = try_with_ios_app(|app| app.makepad_text_view).flatten();
-        if let Some(text_input_view) = view {
-            unsafe {
-                let () = msg_send![text_input_view, reloadInputViews];
-            }
-        }
-    }
-
     extern "C" fn physical_keyboard_changed(_: &Object, _: Sel, _notif: ObjcId) {
         let event = try_with_ios_app(|app| app.sync_physical_keyboard_state()).flatten();
         if let Some(event) = event {
@@ -1167,10 +1154,6 @@ pub fn define_textfield_delegate() -> *const Class {
         decl.add_method(
             sel!(keyboardDidHide:),
             keyboard_did_hide as extern "C" fn(&Object, Sel, ObjcId),
-        );
-        decl.add_method(
-            sel!(inputModeDidChange:),
-            input_mode_did_change as extern "C" fn(&Object, Sel, ObjcId),
         );
         decl.add_method(
             sel!(physicalKeyboardChanged:),
