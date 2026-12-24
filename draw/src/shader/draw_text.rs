@@ -1245,6 +1245,11 @@ pub struct DrawText {
     #[live]
     pub text_overflow: TextOverflow,
 
+    /// Whether to lay text out like any other, but without drawing any of its glyphs.
+    /// A transparent `color` wouldn't hide emoji, which have their own colors.
+    #[rust]
+    pub is_hidden: bool,
+
     /// When true, successive draws extend the area instead of replacing it.
     /// Useful when drawing multiple text chunks that should be treated as one area.
     #[live]
@@ -2799,6 +2804,10 @@ impl DrawText {
         laidout
     }
 
+    fn get_drawn_glyphs<'a>(&self, row: &'a LaidoutRow) -> &'a [LaidoutGlyph] {
+        if self.is_hidden { &[] } else { &row.glyphs }
+    }
+
     fn draw_text(&mut self, cx: &mut Cx2d, origin_in_lpxs: Point<f32>, text: &LaidoutText) {
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         {
@@ -2824,7 +2833,7 @@ impl DrawText {
 
             for row in &text.rows {
                 let row_origin = origin_in_lpxs + Size::from(row.origin_in_lpxs) * self.font_scale;
-                for glyph in &row.glyphs {
+                for glyph in self.get_drawn_glyphs(row) {
                     use crate::text::geom::Point;
 
                     let glyph_origin = Point::new(
@@ -3126,7 +3135,7 @@ impl DrawText {
         out_instances: &mut RecordingBuffer,
     ) {
         let aa_pad_in_lpxs = (self.get_aa_pad_px(cx.cx) / cx.current_dpi_factor() as f32).max(0.0);
-        for glyph in &row.glyphs {
+        for glyph in self.get_drawn_glyphs(row) {
             self.draw_glyph(
                 cx,
                 origin_in_lpxs + Size::from(glyph.origin_in_lpxs) * self.font_scale,

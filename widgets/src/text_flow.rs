@@ -3654,6 +3654,22 @@ impl TextFlow {
         self.first_thing_on_a_line = false;
     }
 
+    /// Draws a box in `color` where `draw_text` would draw `text`, but not the text itself, like for a hidden spoiler.
+    pub fn draw_hidden_text(&mut self, cx: &mut Cx2d, text: &str, color: Vec4f) {
+        let code_color = std::mem::replace(&mut self.draw_block.code_color, color);
+        // Lines through or under the text stay hidden, too.
+        let strikethrough = std::mem::take(&mut self.strikethrough);
+        let underline = std::mem::take(&mut self.underline);
+        self.inline_code.push();
+        self.draw_text.is_hidden = true;
+        self.draw_text(cx, text);
+        self.draw_text.is_hidden = false;
+        self.inline_code.pop();
+        self.underline = underline;
+        self.strikethrough = strikethrough;
+        self.draw_block.code_color = code_color;
+    }
+
     /// Lays out a run of `text` where the turtle is, since what follows it at `pending` may need room on its last row.
     fn lay_out_run(&mut self, cx: &mut Cx2d, text: &str, mut pending: PendingFollowingRoom) -> Option<Rc<LaidoutText>> {
         let finder = self.following_room_finder.as_ref()?;
