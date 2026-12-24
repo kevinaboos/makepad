@@ -451,7 +451,7 @@ class MakepadSurface
     static final int RETURN_KEY_PREVIOUS = 7;
 
     // Keyboard configuration (set by Rust via configureKeyboard)
-    private int mInputMode = INPUT_MODE_TEXT;
+    private int mInputMode = INPUT_MODE_NONE; // until a text field gets the focus
     private int mAutocapitalize = AUTOCAP_SENTENCES;
     private int mAutocorrect = AUTOCORRECT_DEFAULT;
     private int mReturnKeyType = RETURN_KEY_DEFAULT;
@@ -875,6 +875,16 @@ class MakepadSurface
             if (imm != null) {
                 imm.restartInput(this);
             }
+        }
+    }
+
+    // Tells the keyboard app that no text field has the focus, so that it leaves a physical keyboard's keys to us,
+    // e.g., for Space or Enter to press the focused button. The next text field to get the focus configures it again.
+    void leaveTextField() {
+        mInputMode = INPUT_MODE_NONE;
+        InputMethodManager imm = (InputMethodManager) getContext().getSystemService(Context.INPUT_METHOD_SERVICE);
+        if (imm != null) {
+            imm.restartInput(this);
         }
     }
 
@@ -2725,6 +2735,11 @@ public class MakepadActivity
                         if (imm != null && view != null) {
                             imm.hideSoftInputFromWindow(view.getWindowToken(), 0);
                         }
+                    }
+                    // Without a physical keyboard, a text field may still have the focus,
+                    // e.g., if the user just closed the on-screen keyboard.
+                    if (view != null && hasPhysicalTextKeyboard()) {
+                        view.leaveTextField();
                     }
                 }
             }
