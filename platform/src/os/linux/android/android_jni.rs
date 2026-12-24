@@ -2570,13 +2570,14 @@ pub unsafe fn to_java_configure_keyboard(config: &TextInputConfig) {
         env,
         get_activity(),
         "configureKeyboard",
-        "(IIIIZZ)V",
+        "(IIIIZZZ)V",
         input_mode as jni_sys::jint,
         autocapitalize as jni_sys::jint,
         autocorrect as jni_sys::jint,
         return_key_type as jni_sys::jint,
         config.is_multiline as jni_sys::jboolean as c_uint,
-        config.is_secure as jni_sys::jboolean as c_uint
+        config.is_secure as jni_sys::jboolean as c_uint,
+        config.submit_on_enter as jni_sys::jboolean as c_uint
     );
 }
 

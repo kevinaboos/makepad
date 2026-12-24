@@ -457,6 +457,7 @@ class MakepadSurface
     private int mReturnKeyType = RETURN_KEY_DEFAULT;
     private boolean mIsMultiline = true;
     private boolean mIsSecure = false;
+    private boolean mSubmitOnEnter = false;
 
     // Package-private getters for MakepadInputConnection to access shared state
     Editable getEditable() {
@@ -465,6 +466,11 @@ class MakepadSurface
 
     int getInputMode() {
         return mInputMode;
+    }
+
+    // Whether a physical keyboard's Enter key submits a multiline text field instead of adding a line.
+    boolean submitsOnEnter() {
+        return mSubmitOnEnter;
     }
 
     boolean isMultiline() {
@@ -842,11 +848,13 @@ class MakepadSurface
         mReturnKeyType = previous.mReturnKeyType;
         mIsMultiline = previous.mIsMultiline;
         mIsSecure = previous.mIsSecure;
+        mSubmitOnEnter = previous.mSubmitOnEnter;
     }
 
     // Configure keyboard settings - called from Rust before showing keyboard
     public void configureKeyboard(int inputMode, int autocapitalize, int autocorrect,
-                                  int returnKeyType, boolean isMultiline, boolean isSecure) {
+                                  int returnKeyType, boolean isMultiline, boolean isSecure,
+                                  boolean submitOnEnter) {
         boolean changed = (mInputMode != inputMode || mAutocapitalize != autocapitalize ||
                           mAutocorrect != autocorrect || mReturnKeyType != returnKeyType ||
                           mIsMultiline != isMultiline || mIsSecure != isSecure);
@@ -857,6 +865,7 @@ class MakepadSurface
         mReturnKeyType = returnKeyType;
         mIsMultiline = isMultiline;
         mIsSecure = isSecure;
+        mSubmitOnEnter = submitOnEnter;
 
         // If config changed and keyboard is already showing, restart input to apply new settings
         if (changed && mInputConnection != null) {
@@ -2661,13 +2670,14 @@ public class MakepadActivity
     // Configure keyboard settings before showing - called from Rust
     public void configureKeyboard(final int keyboardType, final int autocapitalize,
                                    final int autocorrect, final int returnKeyType,
-                                   final boolean isMultiline, final boolean isSecure) {
+                                   final boolean isMultiline, final boolean isSecure,
+                                   final boolean submitOnEnter) {
         runOnUiThread(new Runnable() {
             @Override
             public void run() {
                 if (view != null) {
                     view.configureKeyboard(keyboardType, autocapitalize, autocorrect,
-                                          returnKeyType, isMultiline, isSecure);
+                                          returnKeyType, isMultiline, isSecure, submitOnEnter);
                 }
             }
         });

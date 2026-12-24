@@ -2445,6 +2445,12 @@ impl Widget for TextInput {
         self.laidout_text = None;
         self.draw_bg.redraw(cx);
         self.check_text_is_empty(cx, Animate::Yes);
+        // The next draw would send this to the platform too, but until then, a keyboard app would add
+        // what's typed to our old text, e.g., to a message that was just sent.
+        let area = self.draw_bg.area();
+        if !area.is_empty() && cx.has_key_focus(area) && !self.is_read_only {
+            self.update_ime_context(cx);
+        }
     }
 
     fn draw_walk(&mut self, cx: &mut Cx2d, _scope: &mut Scope, walk: Walk) -> DrawStep {

@@ -8,6 +8,7 @@ import android.os.Build;
 import android.text.Editable;
 import android.text.Selection;
 import android.text.TextUtils;
+import android.view.InputDevice;
 import android.view.KeyEvent;
 import android.view.inputmethod.BaseInputConnection;
 import android.view.inputmethod.CompletionInfo;
@@ -133,6 +134,18 @@ public class MakepadInputConnection extends BaseInputConnection {
             || keyCode == KeyEvent.KEYCODE_PAGE_UP
             || keyCode == KeyEvent.KEYCODE_PAGE_DOWN
             || keyCode == KeyEvent.KEYCODE_TAB;
+    }
+
+    // Whether this Enter key adds a line to the text instead of submitting it.
+    // In a multiline text field, an on-screen Enter key always does, but a physical one works like on a computer.
+    private boolean addsLine(KeyEvent enter) {
+        if (!mSurface.isMultiline()) {
+            return false;
+        }
+        InputDevice device = enter.getDevice();
+        boolean isPhysical = device != null && !device.isVirtual();
+        boolean submits = enter.isCtrlPressed() || (mSurface.submitsOnEnter() && enter.hasNoModifiers());
+        return !(isPhysical && submits);
     }
 
     // Clear sent buffer (e.g., after applying genuine Rust update)
@@ -766,7 +779,14 @@ public class MakepadInputConnection extends BaseInputConnection {
         // delete the full code point, not just one code unit which would corrupt the string.
         int action = event.getAction();
         int keyCode = event.getKeyCode();
-        if (isNavigationKey(keyCode)) {
+        boolean isEnter = keyCode == KeyEvent.KEYCODE_ENTER || keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER;
+        if (isEnter && action == KeyEvent.ACTION_DOWN && addsLine(event)) {
+            // Some IMEs send sendKeyEvent(ENTER) instead of commitText("\n").
+            // commitText ensures proper notification to Rust via ImeTextState.
+            return commitText("\n", 1);
+        }
+
+        if (isNavigationKey(keyCode) || isEnter) {
             int metaState = event.getMetaState();
             if (action == KeyEvent.ACTION_DOWN) {
                 MakepadNative.surfaceOnKeyDown(keyCode, metaState, event.getRepeatCount() > 0);
@@ -778,7 +798,6 @@ public class MakepadInputConnection extends BaseInputConnection {
 
         boolean handledTextKey = keyCode == KeyEvent.KEYCODE_DEL
             || keyCode == KeyEvent.KEYCODE_FORWARD_DEL
-            || keyCode == KeyEvent.KEYCODE_ENTER
             || isTextKey(event);
 
         if (action == KeyEvent.ACTION_UP && handledTextKey) {
@@ -811,19 +830,6 @@ public class MakepadInputConnection extends BaseInputConnection {
                 }
                 // No selection - delete one code point after cursor
                 return deleteSurroundingTextInCodePoints(0, 1);
-            }
-
-            if (keyCode == KeyEvent.KEYCODE_ENTER) {
-                // Handle Enter key from IME
-                // Some IMEs send sendKeyEvent(ENTER) instead of commitText("\n")
-                if (mSurface.isMultiline()) {
-                    // For multiline: insert newline via commitText
-                    // This ensures proper notification to Rust via ImeTextState
-                    return commitText("\n", 1);
-                }
-                // For single-line: block the Enter key event
-                // The action button (Done/Go/etc) is handled via performEditorAction
-                return true;
             }
 
             if (isTextKey(event)) {
