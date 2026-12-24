@@ -7,7 +7,7 @@ use crate::makepad_draw::text::{
     shaper::ShapedText,
 };
 use crate::{
-    animator::*, html::{FollowingRoomFinder, LabelRuns, PendingFollowingRoom, PendingTextAfterRun}, makepad_derive_widget::*,
+    animator::*, html::{FollowingRoomFinder, OpenWidget, PendingFollowingRoom, PendingTextAfterRun}, makepad_derive_widget::*,
     makepad_draw::shader::draw_text::TextOverflow, makepad_draw::turtle::{RowAlign, RowAlignRole}, makepad_draw::*,
     widget::*, widget_tree::CxWidgetExt,
 };
@@ -90,13 +90,14 @@ script_mod! {
                     sdf.fill(self.mark_color)
                     return sdf.result
                 }
+                // A line goes on past our edges, so it meets the line of the text next to it without a gap.
                 FlowBlockType.Underline => {
-                    sdf.box(0. self.rect_size.y-2. self.rect_size.x 2.0 0.5)
+                    sdf.box(-2., self.rect_size.y - 2., self.rect_size.x + 4., 2., 0.5)
                     sdf.fill(self.line_color)
                     return sdf.result
                 }
                 FlowBlockType.Strikethrough => {
-                    sdf.box(0. self.rect_size.y * 0.45 self.rect_size.x 2.0 0.5)
+                    sdf.box(-2., self.rect_size.y * 0.45, self.rect_size.x + 4., 2., 0.5)
                     sdf.fill(self.line_color)
                     return sdf.result
                 }
@@ -316,11 +317,25 @@ pub struct DrawFlowBlock {
     #[live]
     pub mark_color: Vec4f,
     /// The sides of an inline code box where another part of the box joins it: x for the left, y for the right,
-    /// 1.0 where one does. [`TextFlow::draw_label`] draws the parts of an element's text in code in one box.
+    /// 1.0 where one does. The runs of a label in a box share that box (see [`TextFlow::draw_label`]).
     #[live]
     pub joined_sides: Vec2f,
     #[live]
     pub block_type: FlowBlockType,
+}
+
+impl DrawFlowBlock {
+    /// Draws the lines through and under the text at `rect` in our `line_color`.
+    fn draw_lines(&mut self, cx: &mut Cx2d, rect: Rect, is_struck_through: bool, is_underlined: bool) {
+        if is_underlined {
+            self.block_type = FlowBlockType::Underline;
+            self.draw_abs(cx, rect);
+        }
+        if is_struck_through {
+            self.block_type = FlowBlockType::Strikethrough;
+            self.draw_abs(cx, rect);
+        }
+    }
 }
 
 /// The box that inline code or a mark draws around each of its runs.
@@ -381,8 +396,8 @@ fn get_trailing_white_space_width_in_lpxs(row: &LaidoutRow) -> f32 {
 
 /// The end of the last row of a box that we left open for the next part of the box to join.
 struct OpenBoxEnd {
-    area: Area,
-    rect: Rect,
+    /// The parts of the box on that row, with the one we left open last.
+    areas: SmallVec<[Area; 2]>,
     joined_sides: Vec2f,
     /// How much the box grows when it gets its own end: its padding there, less the one it has where it's joined.
     end_growth: f64,
@@ -391,11 +406,32 @@ struct OpenBoxEnd {
 impl OpenBoxEnd {
     /// Gives the box its own end, since nothing joins it on its row.
     fn close(self, cx: &mut Cx, draw_block: &mut DrawFlowBlock) {
-        let rect = Rect { size: self.rect.size + dvec2(self.end_growth, 0.0), ..self.rect };
-        self.area.set_rect(cx, &rect);
-        let area = std::mem::replace(&mut draw_block.draw_vars.area, self.area);
+        let Some(&open_area) = self.areas.last() else {
+            return;
+        };
+        let rect = open_area.rect(cx);
+        open_area.set_rect(cx, &Rect { size: rect.size + dvec2(self.end_growth, 0.0), ..rect });
+        let area = std::mem::replace(&mut draw_block.draw_vars.area, open_area);
         draw_block.draw_vars.set_instance_on_area(cx, id!(joined_sides), &[self.joined_sides.x, 0.0]);
         draw_block.draw_vars.area = area;
+    }
+
+    /// Makes `rect`, the part of the box that joins this end, as tall as the box on this row, and the box as tall
+    /// as `rect`, since e.g., code is less tall than the text around it.
+    fn match_height(&self, cx: &mut Cx, rect: Rect) -> Rect {
+        let Some(open_rect) = self.areas.last().filter(|area| area.is_valid(cx)).map(|area| area.rect(cx)) else {
+            return rect;
+        };
+        let top = rect.pos.y.min(open_rect.pos.y);
+        let bottom = (rect.pos.y + rect.size.y).max(open_rect.pos.y + open_rect.size.y);
+        let set_height = |rect: Rect| Rect { pos: dvec2(rect.pos.x, top), size: dvec2(rect.size.x, bottom - top) };
+        if bottom - top > open_rect.size.y + 0.01 {
+            for area in &self.areas {
+                let rect = area.rect(cx);
+                area.set_rect(cx, &set_height(rect));
+            }
+        }
+        set_height(rect)
     }
 }
 
@@ -982,12 +1018,16 @@ pub struct TextFlow {
     /// The color of marked text that has no color of its own, like a link's has. `None` leaves it `font_color`.
     #[live]
     pub mark_text_color: Option<Vec4f>,
-    /// The runs that the widget Html is drawing draws its element's text in, when that text has marks in it.
+    /// The text of the element whose widget Html is drawing, when there's more to it than plain text,
+    /// until the widget leaves drawing it to Html (see [`Self::draw_label`]).
     #[rust]
-    label_runs: Option<LabelRuns>,
-    /// Which boxes join the box of the next run we draw, while [`Self::draw_label`] draws an element's text in code.
+    html_label: Option<String>,
+    /// The widgets that left drawing their labels to Html, which is drawing those now, innermost last.
     #[rust]
-    box_joins: BoxJoins,
+    open_widgets: Vec<OpenWidget>,
+    /// Whether the next run we draw shares its box with the one after it, while Html draws a label in a box.
+    #[rust]
+    is_box_shared_with_next_run: bool,
     /// The end of the box of the last run we drew, while it waits for the next part of the box to join it.
     #[rust]
     open_box_end: Option<OpenBoxEnd>,
@@ -1005,6 +1045,9 @@ pub struct TextFlow {
     /// The collapsed block margin that's applied right before the next content is drawn.
     #[rust]
     pending_block_margin: f64,
+    /// The last block margin we applied, and where the turtle was after it.
+    #[rust]
+    applied_block_margin: Option<(f64, DVec2)>,
     /// Whether no content has been drawn yet in the current flow, list item (past its marker), quote, code block or table cell.
     #[rust]
     is_at_block_start: bool,
@@ -1233,6 +1276,15 @@ impl TextFlow {
         }
     }
 
+    /// Tracks `area` of an inline widget without text, like an image, so the widget it's in, like a link, gets the
+    /// clicks on it. If it drew text instead, that's tracked already.
+    pub(crate) fn track_inline_widget(&mut self, cx: &mut Cx2d, area: Area) {
+        if !self.was_text_drawn_in_inline_content && cx.turtle().pos() != self.inline_content_start_pos {
+            let rect = area.rect(cx);
+            self.areas_tracker.track_rect(cx, rect);
+        }
+    }
+
     /// Ends inline content begun with [`Self::begin_inline_content`] and charges it to the line budget.
     ///
     /// When held content overruns the last allowed line, or leaves no room there for what follows, we end the
@@ -1245,6 +1297,7 @@ impl TextFlow {
             // image, is atomic: a line can break on either side of it.
             if cx.turtle().pos() != self.inline_content_start_pos {
                 self.line_break_before = PrecedingContext::AFTER_ATOMIC_INLINE;
+                self.close_open_box_end(cx);
             }
         }
         if self.max_lines > 0 && self.has_left_uncharged_row(cx) {
@@ -1323,6 +1376,24 @@ impl TextFlow {
         }
         if was_wrap_off {
             cx.turtle_mut().set_flow_wrap(true);
+        }
+    }
+
+    /// Ends inline content like [`Self::end_inline_content`], for a widget whose label Html draws next.
+    ///
+    /// When the widget hasn't drawn anything itself, that takes back [`Self::begin_inline_content`],
+    /// so the label starts like it would have without the widget.
+    pub(crate) fn end_inline_content_before_label(&mut self, cx: &mut Cx2d, hold: Option<InlineContentHold>) {
+        if self.was_text_drawn_in_inline_content || cx.turtle().pos() != self.inline_content_start_pos {
+            self.end_inline_content(cx, hold);
+            return;
+        }
+        if let Some(hold) = hold {
+            self.is_holding_inline_content = false;
+            if std::mem::take(&mut self.is_wrap_off_for_inline_content) {
+                cx.turtle_mut().set_flow_wrap(true);
+            }
+            cx.remove_clip_rect_at(hold.clip_index);
         }
     }
 
@@ -1423,6 +1494,8 @@ impl ScriptHook for TextFlow {
 #[derive(Default)]
 pub struct RectAreasTracker {
     pub areas: SmallVec<[Area; 4]>,
+    /// Whether a widget claimed each of `areas`, for the ones we know (see [`Self::claim`]).
+    is_claimed: SmallVec<[bool; 4]>,
     pos: usize,
     stack: SmallVec<[usize; 2]>,
 }
@@ -1431,6 +1504,7 @@ impl RectAreasTracker {
     fn clear_stack(&mut self) {
         self.pos = 0;
         self.areas.clear();
+        self.is_claimed.clear();
         self.stack.clear();
     }
 
@@ -1443,6 +1517,30 @@ impl RectAreasTracker {
         return (self.stack.pop().unwrap(), self.pos);
     }
 
+    /// Whether a widget tracks the areas we draw now, like a link does with its label's.
+    pub fn is_tracking(&self) -> bool {
+        !self.stack.is_empty()
+    }
+
+    /// Returns the areas from `start` to `end` that no widget has claimed.
+    pub fn get_unclaimed(&self, (start, end): (usize, usize)) -> SmallVec<[Area; 2]> {
+        (start..end)
+            .filter(|&index| !self.is_claimed.get(index).is_some_and(|is_claimed| *is_claimed))
+            .map(|index| self.areas[index])
+            .collect()
+    }
+
+    /// Like [`Self::get_unclaimed`], but also claims those areas for the widget that asks, like for a link that
+    /// handles the clicks on it, so that a widget around it leaves them to it.
+    pub fn claim(&mut self, (start, end): (usize, usize)) -> SmallVec<[Area; 2]> {
+        let areas = self.get_unclaimed((start, end));
+        if self.is_claimed.len() < end {
+            self.is_claimed.resize(end, false);
+        }
+        self.is_claimed[start..end].fill(true);
+        areas
+    }
+
     pub fn track_rect(&mut self, cx: &mut Cx2d, rect: Rect) {
         if self.stack.len() > 0 {
             if self.pos >= self.areas.len() {
@@ -1452,6 +1550,17 @@ impl RectAreasTracker {
             self.pos += 1;
         }
     }
+}
+
+/// Replaces `drawn_areas`, where a widget drew its text the last time, with `new_areas`, where it did now, so that
+/// a press or a hover on one of them goes on. If there are fewer now, the last one stands in for the missing ones.
+pub fn update_drawn_areas(cx: &mut Cx, drawn_areas: &mut SmallVec<[Area; 2]>, new_areas: SmallVec<[Area; 2]>) {
+    for (index, drawn_area) in drawn_areas.iter().enumerate() {
+        if let Some(new_area) = new_areas.get(index).or(new_areas.last()) {
+            cx.update_area_refs(*drawn_area, *new_area);
+        }
+    }
+    *drawn_areas = new_areas;
 }
 
 #[derive(Clone)]
@@ -1744,6 +1853,10 @@ impl TextFlow {
         self.font_colors.clear();
         self.mark_font_colors.clear();
         self.area_stack.clear();
+        self.html_label = None;
+        self.open_widgets.clear();
+        self.is_box_shared_with_next_run = false;
+        self.open_box_end = None;
         self.mark_as_line_start();
         self.clear_line_break_after();
         self.table_num_columns = 0;
@@ -1755,6 +1868,7 @@ impl TextFlow {
         self.open_table_rows.clear();
         self.cell_text_align_x = 0.0;
         self.pending_block_margin = 0.0;
+        self.applied_block_margin = None;
         self.is_at_block_start = true;
     }
 
@@ -1827,61 +1941,62 @@ impl TextFlow {
         self.set_line_break_after(FollowingContext::END_OF_TEXT, 0.0, false);
     }
 
-    /// Sets the runs that the widget Html draws next draws its element's text in, if marks split that text.
-    pub(crate) fn set_label_runs(&mut self, label_runs: Option<LabelRuns>) {
-        self.label_runs = label_runs;
+    /// Draws `label`, the text of the element whose widget Html is drawing, with everything in it, like formatting,
+    /// line breaks, links, and images.
+    ///
+    /// Html draws a label that's more than plain text itself, and then this returns a step.
+    /// Return that from `draw_walk`, and Html calls `draw_walk` again once it has drawn the label.
+    /// The styles you set before the step apply to the label, so take them back after it.
+    ///
+    /// Text that isn't its element's draws like [`Self::draw_text`] draws it.
+    ///
+    /// In inline code, like the box a widget draws its text in by pushing `inline_code`, the label stays in one box,
+    /// and the marks in it color their parts of it.
+    pub fn draw_label(&mut self, cx: &mut Cx2d, label: &str) -> DrawStep {
+        if self.html_label.as_deref() == Some(label) {
+            self.html_label = None;
+            return DrawStep::make_step();
+        }
+        self.draw_text(cx, label);
+        DrawStep::done()
     }
 
-    /// Draws `label`, the text of the element whose widget Html is drawing, with the `<mark>`s in it.
-    ///
-    /// A widget that shows its element's text can draw it with this instead of [`Self::draw_text`],
-    /// so the marks in it show. Text that isn't its element's draws like `draw_text` draws it.
-    ///
-    /// In inline code, like the box a widget draws its text in by pushing `inline_code`, the text stays in one box,
-    /// and the marks color their parts of it.
-    pub fn draw_label(&mut self, cx: &mut Cx2d, label: &str) {
-        let Some(label_runs) = self.label_runs.take() else {
-            self.draw_text(cx, label);
-            return;
-        };
-        if !label_runs.is_label(label) {
-            self.label_runs = Some(label_runs);
-            self.draw_text(cx, label);
-            return;
+    /// Sets the text of the element whose widget Html draws next, when there's more to it than plain text.
+    pub(crate) fn set_html_label(&mut self, label: Option<String>) {
+        self.html_label = label;
+    }
+
+    /// Whether the widget that Html is drawing hasn't left drawing its label to Html.
+    pub(crate) fn has_html_label(&self) -> bool {
+        self.html_label.is_some()
+    }
+
+    /// The widgets whose labels Html is drawing now, innermost last.
+    pub(crate) fn open_widgets(&self) -> &[OpenWidget] {
+        &self.open_widgets
+    }
+
+    /// Notes that Html draws the label of `widget` from now on, until [`Self::end_widget_label`].
+    pub(crate) fn begin_widget_label(&mut self, mut widget: OpenWidget) {
+        widget.is_in_box = self.inline_code.value() > 0;
+        self.open_widgets.push(widget);
+    }
+
+    pub(crate) fn end_widget_label(&mut self, cx: &mut Cx) {
+        self.open_widgets.pop();
+        // The box that a widget is in itself goes on after its label.
+        if !self.open_widgets.iter().any(|widget| widget.is_in_box) {
+            self.close_open_box_end(cx);
         }
-        // The last run goes on with what follows the widget, which Html may have left for its first run to find.
-        let line_break_after =
-            (self.line_break_after, self.trailing_glue_width_in_lpxs, self.is_trailing_glue_in_inline_code);
-        let mut pending_text_after_widget = self.pending_text_after_run.take();
-        let pending_following_room = self.pending_following_room;
-        let run_count = label_runs.runs().len();
-        let is_in_code = self.inline_code.value() > 0;
-        for (index, run) in label_runs.runs().iter().enumerate() {
-            let text = &label[run.range.clone()];
-            if run.is_marked {
-                self.mark.push();
-            }
-            if index + 1 < run_count {
-                // The other runs go on with the rest of the label, which Html finds like it does for its own runs.
-                if !self.content_truncated {
-                    label_runs.set_line_break_after_run(cx, self, index);
-                }
-            } else {
-                self.set_line_break_after(line_break_after.0, line_break_after.1, line_break_after.2);
-                self.pending_text_after_run = pending_text_after_widget.take();
-                self.pending_following_room = pending_following_room;
-            }
-            if is_in_code {
-                // A run before ours joins our box only once it has drawn something, which ends a line's start.
-                self.box_joins = BoxJoins { start: index > 0 && !self.first_thing_on_a_line, end: index + 1 < run_count };
-            }
-            self.draw_text(cx, text);
-            self.box_joins = BoxJoins::default();
-            if run.is_marked {
-                self.mark.pop();
-            }
-        }
-        // A part of the box that a run left open, when the next one drew nothing, gets its own end.
+    }
+
+    /// Sets whether the runs we draw from now on share their box with the run after them.
+    pub(crate) fn set_is_box_shared_with_next_run(&mut self, is_shared: bool) {
+        self.is_box_shared_with_next_run = is_shared;
+    }
+
+    /// Gives a box that a run left open its own end, when nothing joins it.
+    fn close_open_box_end(&mut self, cx: &mut Cx) {
         if let Some(open_box_end) = self.open_box_end.take() {
             open_box_end.close(cx, &mut self.draw_block);
         }
@@ -2345,7 +2460,13 @@ impl TextFlow {
         if self.is_at_block_start {
             self.is_at_block_start = false;
         } else if margin > 0.0 {
-            cx.turtle_new_line_with_spacing(margin);
+            // A margin right after another one collapses into it, e.g., when a link starts with a paragraph.
+            let pos = cx.turtle().pos();
+            let applied_margin = self.applied_block_margin.filter(|(_, end)| *end == pos).map_or(0.0, |(margin, _)| margin);
+            if margin > applied_margin {
+                cx.turtle_new_line_with_spacing(margin - applied_margin);
+                self.applied_block_margin = Some((margin, cx.turtle().pos()));
+            }
         }
     }
 
@@ -3277,10 +3398,11 @@ impl TextFlow {
                 if inline_box.joins.start {
                     cx.turtle_mut().set_flow_wrap(false);
                 }
-                if inline_box.joins.start && !is_first_row_white_space {
-                    self.open_box_end = None;
-                } else if let Some(open_box_end) = self.open_box_end.take() {
-                    open_box_end.close(cx, &mut self.draw_block);
+                let mut joined_box_end = self.open_box_end.take();
+                if !inline_box.joins.start || is_first_row_white_space {
+                    if let Some(open_box_end) = joined_box_end.take() {
+                        open_box_end.close(cx, &mut self.draw_block);
+                    }
                 }
 
                 // Walk the box's left padding so the actual text glyphs
@@ -3326,9 +3448,7 @@ impl TextFlow {
                     0.0,
                     |row| (get_trailing_white_space_width_in_lpxs(row) * self.draw_text.font_scale) as f64,
                 );
-                // A mark is part of the text it's in, so it keeps that text's line through it or under it.
-                let is_struck_through = inline_box.is_mark && self.strikethrough.value() > 0;
-                let is_underlined = inline_box.is_mark && self.underline.value() > 0;
+                let (is_struck_through, is_underlined) = (self.strikethrough.value() > 0, self.underline.value() > 0);
                 let (dt, db, areas_tracker, open_box_end) =
                     (&mut self.draw_text, &mut self.draw_block, &mut self.areas_tracker, &mut self.open_box_end);
                 db.line_color = font_color;
@@ -3350,34 +3470,42 @@ impl TextFlow {
                     let joins_end = is_last_row && inline_box.joins.end;
                     let padding_left = if is_first_row { inline_box.get_start_padding() } else { inline_box.padding.left };
                     let padding_right = if is_last_row { inline_box.get_end_padding() } else { inline_box.padding.right };
-                    let rect = Rect {
+                    let mut rect = Rect {
                         pos: text_rect.pos - dvec2(padding_left, inline_box.padding.top),
                         size: text_rect.size
                             + dvec2(padding_left + padding_right, inline_box.padding.top + inline_box.padding.bottom),
                     };
+                    let joined_box_end = if joins_start { joined_box_end.take() } else { None };
+                    if let Some(joined_box_end) = &joined_box_end {
+                        rect = joined_box_end.match_height(cx, rect);
+                    }
                     db.block_type = inline_box.get_block_type();
                     db.joined_sides = vec2(joins_start as u8 as f32, joins_end as u8 as f32);
                     db.draw_abs(cx, rect);
                     if joins_end {
+                        let mut areas = joined_box_end.map_or_else(SmallVec::new, |joined_box_end| joined_box_end.areas);
+                        areas.push(db.draw_vars.area);
                         *open_box_end = Some(OpenBoxEnd {
-                            area: db.draw_vars.area,
-                            rect,
+                            areas,
                             joined_sides: db.joined_sides,
                             end_growth: inline_box.padding.right - inline_box.get_end_padding() - last_row_white_space_width,
                         });
                     }
                     db.joined_sides = Vec2f::default();
                     areas_tracker.track_rect(cx, rect);
-                    if is_struck_through || is_underlined {
-                        db.block_type =
-                            if is_struck_through { FlowBlockType::Strikethrough } else { FlowBlockType::Underline };
-                        // The line spans the whole mark, so it meets the line of the text on either side without a gap.
-                        let line_rect = Rect {
-                            pos: dvec2(rect.pos.x, text_rect.pos.y),
-                            size: dvec2(rect.size.x, text_rect.size.y),
-                        };
-                        db.draw_abs(cx, line_rect);
-                    }
+                    // A line spans the whole mark, so it meets the line of the text on either side without a gap.
+                    // Code has its line under the text, like the rest of its box.
+                    let line_start = if inline_box.is_mark || joins_start { rect.pos.x } else { text_rect.pos.x };
+                    let line_end = if inline_box.is_mark || joins_end {
+                        rect.pos.x + rect.size.x
+                    } else {
+                        text_rect.pos.x + text_rect.size.x
+                    };
+                    let line_rect = Rect {
+                        pos: dvec2(line_start, text_rect.pos.y),
+                        size: dvec2(line_end - line_start, text_rect.size.y),
+                    };
+                    db.draw_lines(cx, line_rect, is_struck_through, is_underlined);
                 });
                 db.code_color = code_color;
 
@@ -3407,26 +3535,13 @@ impl TextFlow {
                 result
             } else {
                 let laidout_text = self.pending_following_room.and_then(|pending| self.lay_out_run(cx, text, pending));
+                let (is_struck_through, is_underlined) = (self.strikethrough.value() > 0, self.underline.value() > 0);
                 let (dt, db, areas_tracker) = (&mut self.draw_text, &mut self.draw_block, &mut self.areas_tracker);
-                if self.strikethrough.value() > 0 {
-                    db.line_color = font_color;
-                    db.block_type = FlowBlockType::Strikethrough;
-                    dt.draw_laidout_resumable_with(cx, text, laidout_text, |cx, rect, _| {
-                        db.draw_abs(cx, rect);
-                        areas_tracker.track_rect(cx, rect);
-                    })
-                } else if self.underline.value() > 0 {
-                    db.line_color = font_color;
-                    db.block_type = FlowBlockType::Underline;
-                    dt.draw_laidout_resumable_with(cx, text, laidout_text, |cx, rect, _| {
-                        db.draw_abs(cx, rect);
-                        areas_tracker.track_rect(cx, rect);
-                    })
-                } else {
-                    dt.draw_laidout_resumable_with(cx, text, laidout_text, |cx, rect, _| {
-                        areas_tracker.track_rect(cx, rect);
-                    })
-                }
+                db.line_color = font_color;
+                dt.draw_laidout_resumable_with(cx, text, laidout_text, |cx, rect, _| {
+                    db.draw_lines(cx, rect, is_struck_through, is_underlined);
+                    areas_tracker.track_rect(cx, rect);
+                })
             };
             if let Some((run_start, row_end)) = held_run_bounds.filter(|_| self.overrun_start_x.is_none()) {
                 let last_row = laidout_text.rows.last().unwrap();
@@ -3539,7 +3654,11 @@ impl TextFlow {
                 is_marked,
                 padding: self.inline_code_padding,
                 margin: self.inline_code_margin,
-                joins: self.box_joins,
+                joins: BoxJoins {
+                    // A run before ours has drawn something once it has ended a line's start.
+                    start: self.open_box_end.is_some() && !self.first_thing_on_a_line,
+                    end: self.is_box_shared_with_next_run,
+                },
                 // A mark keeps its padding where it joins the rest of the box.
                 join_padding: if is_marked { self.mark_padding } else { Inset::default() },
             })
@@ -3796,15 +3915,7 @@ impl Widget for TextFlowLink {
         tf.underline.pop();
 
         let (start, end) = tf.areas_tracker.pop_tracker();
-
-        if self.drawn_areas.len() == end - start {
-            for i in 0..end - start {
-                self.drawn_areas[i] =
-                    cx.update_area_refs(self.drawn_areas[i], tf.areas_tracker.areas[i + start]);
-            }
-        } else {
-            self.drawn_areas = SmallVec::from(&tf.areas_tracker.areas[start..end]);
-        }
+        update_drawn_areas(cx, &mut self.drawn_areas, SmallVec::from(&tf.areas_tracker.areas[start..end]));
 
         DrawStep::done()
     }

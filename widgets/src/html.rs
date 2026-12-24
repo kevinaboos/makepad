@@ -1,9 +1,9 @@
 mod following_text;
 use following_text::{
-    set_following_room_after_widget, set_line_break_after_run, set_line_break_after_widget, FollowingRoomCache,
-    TextAfterRunCache, TextAfterRunStyles, WidgetRuns,
+    get_plain_text_range, is_box_shared_with_next_run, set_following_room_after_widget, set_line_break_after_run,
+    set_line_break_after_widget, FollowingRoomCache, TextAfterRunCache, TextAfterRunStyles, WidgetRuns,
 };
-pub(crate) use following_text::{FollowingRoomFinder, LabelRuns, PendingFollowingRoom, PendingTextAfterRun};
+pub(crate) use following_text::{FollowingRoomFinder, OpenWidget, PendingFollowingRoom, PendingTextAfterRun};
 
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -17,7 +17,7 @@ use crate::{
     makepad_draw::turtle::{Baseline, RowAlign},
     makepad_draw::*,
     makepad_html::*,
-    text_flow::{trim_trailing_line_breaks, TextFlow},
+    text_flow::{trim_trailing_line_breaks, update_drawn_areas, TextFlow},
     widget::*,
     WidgetMatchEvent,
 };
@@ -26,6 +26,10 @@ const BULLET: &str = "•";
 
 /// How much `<sub>` and `<sup>` scale the font size.
 const SUB_SUP_FONT_SIZE_SCALE: f64 = 0.7;
+
+/// How many elements in one another can have their widgets open. In deeper ones, we draw what's in them without theirs,
+/// since every widget gets all of the text in its element.
+const MAX_OPEN_WIDGETS: usize = 100;
 
 /// The default text color of an [`HtmlLink`]: #0000EE, the classic browser link blue.
 pub const HTML_LINK_COLOR: Vec4f = vec4(0.0, 0.0, 238.0 / 255.0, 1.0);
@@ -708,7 +712,11 @@ impl Html {
             let Some(element) = self.open_elements.pop() else {
                 break;
             };
-            if element.lc == live_id!(details) {
+            if let Some(widget) = element.widget {
+                self.text_flow.end_widget_label(cx);
+                // The widget takes back the styles it set for its label.
+                widget.draw_all(cx, &mut Scope::with_data(&mut self.text_flow));
+            } else if element.lc == live_id!(details) {
                 self.pop_details_level(cx);
             } else if element.lc == live_id!(summary) {
                 if let Some(summary) = self.open_summaries.pop() {
@@ -813,7 +821,9 @@ impl Html {
             if !text.is_empty() && !tf.is_content_truncated() {
                 set_line_break_after_run(cx, tf, doc, node.index + 1, text, collapsed_details_end, text_after_run_cache);
             }
+            tf.set_is_box_shared_with_next_run(is_box_shared_with_next_run(tf, doc, node.index + 1));
             tf.draw_text(cx, text);
+            tf.set_is_box_shared_with_next_run(false);
             tf.clear_line_break_after();
             true
         } else {
@@ -959,6 +969,7 @@ impl Widget for Html {
                         self.open_elements.push(OpenElement {
                             lc: live_id!(details),
                             until: node.end_index().unwrap_or(usize::MAX),
+                            widget: None,
                         });
                     }
                     // Small top margin so a `<details>` doesn't butt up
@@ -1084,6 +1095,7 @@ impl Widget for Html {
                         self.open_elements.push(OpenElement {
                             lc: live_id!(summary),
                             until: node.end_index().unwrap_or(usize::MAX),
+                            widget: None,
                         });
                     }
                     node.walk();
@@ -1148,6 +1160,7 @@ impl Widget for Html {
                     node.index = handle_custom_widget(
                         cx,
                         tf,
+                        &mut self.open_elements,
                         &doc,
                         &mut node,
                         collapsed_details_end,
@@ -1163,7 +1176,7 @@ impl Widget for Html {
                                 .close_index()
                                 .or(node.end_index())
                                 .unwrap_or(usize::MAX);
-                            self.open_elements.push(OpenElement { lc, until });
+                            self.open_elements.push(OpenElement { lc, until, widget: None });
                         }
                     }
                 }
@@ -1219,10 +1232,12 @@ impl Widget for Html {
 /// the node index at which the caller should resume: past the element's own
 /// close tag, or at the enclosing close tag that ended it, or past a void
 /// element's attributes. The element's content is the widget's, so the
-/// caller must not walk into it.
+/// caller must not walk into it, unless the widget leaves drawing its label to
+/// us: then the caller goes on in it, and the widget joins `open_elements`.
 fn handle_custom_widget(
     cx: &mut Cx2d,
     tf: &mut TextFlow,
+    open_elements: &mut Vec<OpenElement>,
     doc: &Rc<HtmlDoc>,
     node: &mut HtmlWalker,
     collapsed_details_end: Option<usize>,
@@ -1239,9 +1254,12 @@ fn handle_custom_widget(
     if tf.is_content_truncated() {
         return resume;
     }
-    let Some(template) = node.open_tag_nc() else {
+    let Some(template) = node.open_tag_nc().filter(|template| tf.has_template(*template)) else {
         return resume;
     };
+    if tf.open_widgets().len() >= MAX_OPEN_WIDGETS {
+        return open_index + 1;
+    }
 
     // Key by the node's stable index in the parsed doc rather than a
     // visit-order counter: skip mode (a collapsed <details>) doesn't visit
@@ -1256,8 +1274,9 @@ fn handle_custom_widget(
     // parser resolved its end — so `<li><a href=u>link</li>` keeps its
     // label, and a void element, which has no content, gets none.
     let label = element_text(doc, open_index, content_end);
+    let has_text = !label.is_empty();
 
-    if let Some(item) = tf.item_with_scope(cx, &mut scope_with_attrs, id, template) {
+    if let Some(mut item) = tf.item_with_scope(cx, &mut scope_with_attrs, id, template) {
         item.set_text(cx, &label);
         // A widget is walked atomically, so on the last allowed line it has to
         // be kept there rather than relocated onto a row the budget cannot pay
@@ -1270,17 +1289,35 @@ fn handle_custom_widget(
             return resume;
         }
         // Images and other widgets without a label draw no runs.
-        if !label.is_empty() {
+        if has_text {
             let widget_runs = WidgetRuns { open_index, close_index: content_end, node_index_after_widget: resume };
             set_line_break_after_widget(cx, tf, doc, widget_runs, collapsed_details_end, text_after_run_cache);
-            tf.set_label_runs(LabelRuns::new(doc, widget_runs, &label, collapsed_details_end, text_after_run_cache));
         }
-        let mut draw_scope = Scope::with_data(tf);
-        item.draw_all(cx, &mut draw_scope);
-        tf.set_label_runs(None);
+        // The widget can leave drawing a label that's more than plain text to us.
+        let is_label_rich = get_plain_text_range(&doc.nodes[open_index + 1..content_end]).is_none();
+        let open_widget = is_label_rich.then(|| OpenWidget::new(tf, content_end));
+        let next_run_index = if is_label_rich { open_index + 1 } else { resume };
+        tf.set_is_box_shared_with_next_run(is_box_shared_with_next_run(tf, doc, next_run_index));
+        tf.set_html_label(is_label_rich.then(|| label.into_owned()));
+        let is_step = item.draw(cx, &mut Scope::with_data(tf)).is_step();
+        let is_label_left_to_us = is_step && is_label_rich && !tf.has_html_label();
+        if is_step && !is_label_left_to_us {
+            item.draw_all(cx, &mut Scope::with_data(tf));
+        }
+        tf.set_html_label(None);
+        tf.set_is_box_shared_with_next_run(false);
         tf.clear_line_break_after();
         // An element that draws nothing (e.g., an empty <span>) shouldn't use up its container's start.
         tf.end_inline_widget(cx, block_start_state);
+        if let Some(open_widget) = open_widget.filter(|_| is_label_left_to_us) {
+            tf.end_inline_content_before_label(cx, hold);
+            tf.begin_widget_label(open_widget);
+            open_elements.push(OpenElement { lc: template, until: content_end, widget: Some(item) });
+            return open_index + 1;
+        }
+        if !has_text {
+            tf.track_inline_widget(cx, item.area());
+        }
         if hold.is_some() && tf.is_atomic_inline_content_on_last_line(cx) {
             set_following_room_after_widget(cx, tf, doc, resume, collapsed_details_end, following_room_cache);
         }
@@ -1345,6 +1382,9 @@ pub struct HtmlLink {
 
     #[rust]
     drawn_areas: SmallVec<[Area; 2]>,
+    /// Whether Html is drawing our label, since there's more in it than plain text.
+    #[rust]
+    is_drawing_label: bool,
     #[live(true)]
     grab_key_focus: bool,
 
@@ -1417,6 +1457,8 @@ impl Widget for HtmlLink {
 
         self.widget_match_event(cx, event, scope);
 
+        // The pointer can go from one of our areas right to another, which still hovers us.
+        let mut is_hovered = None;
         for i in 0..self.drawn_areas.len() {
             let area = self.drawn_areas[i];
             match event.hits(cx, area) {
@@ -1436,13 +1478,13 @@ impl Widget for HtmlLink {
                 }
                 Hit::FingerHoverIn(_) => {
                     cx.set_cursor(MouseCursor::Hand);
-                    self.animator_play(cx, ids!(hover.on));
+                    is_hovered = Some(true);
                 }
                 Hit::FingerHoverOver(_) => {
                     cx.set_cursor(MouseCursor::Hand);
                 }
                 Hit::FingerHoverOut(_) => {
-                    self.animator_play(cx, ids!(hover.off));
+                    is_hovered = is_hovered.or(Some(false));
                 }
                 Hit::FingerLongPress(_) => {
                     self.emit_url_action(cx, HtmlLinkAction::SecondaryClicked {
@@ -1472,6 +1514,23 @@ impl Widget for HtmlLink {
                 _ => (),
             }
         }
+        // An area we were hovered on can become that of a widget in our label, e.g., of a spoiler that hides its
+        // text again, and then only that widget gets to know when the pointer leaves it.
+        if is_hovered.is_none() && self.hovered > 0.0 && self.pressed == 0.0 {
+            is_hovered = match event {
+                Event::MouseMove(e) => {
+                    let is_over = self.drawn_areas.iter().any(|area| area.clipped_rect(cx).contains(e.abs));
+                    (!is_over).then_some(false)
+                }
+                Event::MouseLeave(_) => Some(false),
+                _ => None,
+            };
+        }
+        match is_hovered {
+            Some(true) => self.animator_play(cx, ids!(hover.on)),
+            Some(false) => self.animator_play(cx, ids!(hover.off)),
+            None => (),
+        }
     }
 
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, _walk: Walk) -> DrawStep {
@@ -1479,8 +1538,6 @@ impl Widget for HtmlLink {
             return DrawStep::done();
         };
 
-        tf.underline.push();
-        tf.areas_tracker.push_tracker();
         // Pressed wins over hovered (a press also sets `hovered`), and both fall
         // back to the base color when unset, so a link with no hover_color keeps
         // its color while hovered instead of dropping to the ambient text color.
@@ -1498,34 +1555,32 @@ impl Widget for HtmlLink {
         } else {
             self.color_in_mark
         };
-        let mut pushed_color = false;
-        if let Some(color) = state_color {
-            tf.font_colors.push(color);
-            pushed_color = true;
+        if !self.is_drawing_label {
+            tf.underline.push();
+            tf.areas_tracker.push_tracker();
+            if let Some(color) = state_color {
+                tf.font_colors.push(color);
+            }
+            if let Some(color) = state_color_in_mark {
+                tf.mark_font_colors.push(color);
+            }
+            // When this is a step, we get here again once our label is drawn.
+            self.is_drawing_label = true;
+            tf.draw_label(cx, self.text.as_ref())?;
         }
-        if let Some(color) = state_color_in_mark {
-            tf.mark_font_colors.push(color);
-        }
-        tf.draw_label(cx, self.text.as_ref());
+        self.is_drawing_label = false;
 
         if state_color_in_mark.is_some() {
             tf.mark_font_colors.pop();
         }
-        if pushed_color {
+        if state_color.is_some() {
             tf.font_colors.pop();
         }
         tf.underline.pop();
 
-        let (start, end) = tf.areas_tracker.pop_tracker();
-
-        if self.drawn_areas.len() == end - start {
-            for i in 0..end - start {
-                self.drawn_areas[i] =
-                    cx.update_area_refs(self.drawn_areas[i], tf.areas_tracker.areas[i + start]);
-            }
-        } else {
-            self.drawn_areas = SmallVec::from(&tf.areas_tracker.areas[start..end]);
-        }
+        let tracked_range = tf.areas_tracker.pop_tracker();
+        let areas = tf.areas_tracker.claim(tracked_range);
+        update_drawn_areas(cx, &mut self.drawn_areas, areas);
 
         DrawStep::done()
     }
@@ -1628,6 +1683,8 @@ struct OpenElement {
     /// Its own close tag's index, or, when it has none, the index the
     /// parser resolved as its end.
     until: usize,
+    /// The widget of a custom element, which left drawing its label to us and draws again after it.
+    widget: Option<WidgetRef>,
 }
 
 /// The format and metadata of a list at a given nesting level.
