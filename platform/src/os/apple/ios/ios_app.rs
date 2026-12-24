@@ -191,8 +191,6 @@ pub enum IosTextInputEvent {
     /// Full text+selection state forwarded from the UITextView (text, start,
     /// end), plus the marked-text range while the keyboard is composing.
     SelectionChanged(String, usize, usize, Option<(usize, usize)>),
-    /// Key event routed through the queue (Return)
-    KeyEvent(KeyCode),
 }
 
 pub struct IosApp {
@@ -229,6 +227,13 @@ pub struct IosApp {
     /// Keyboard notification observer delegate - stored for cleanup
     keyboard_observer_delegate: Option<ObjcId>,
     physical_keyboard_connected: bool,
+    /// The hardware keys whose press we handled, which makes their release ours too.
+    pub hardware_keys_down: Vec<KeyCode>,
+    /// The presses of a hardware Enter key that iOS hasn't typed into the text view yet, oldest first,
+    /// and whether text was still being composed at that time.
+    typed_enters: Vec<(KeyEvent, bool)>,
+    /// The latest one, which iOS types again and again while it's held down.
+    latest_typed_enter: Option<KeyEvent>,
     /// Cached keyboard config to avoid redundant reloadInputViews calls
     last_keyboard_config: Option<crate::ime::TextInputConfig>,
     /// Root view controller for status bar / home indicator control
@@ -262,7 +267,6 @@ unsafe fn create_makepad_text_view(
     (*view).set_ivar::<f64>("ime_line_height", 0.0);
     (*view).set_ivar::<bool>("_is_multiline", false);
     (*view).set_ivar::<bool>("_submit_on_enter", false);
-    (*view).set_ivar::<bool>("_is_read_only", false);
     (*view).set_ivar::<BOOL>("programmatic_update", NO);
     let clear_color: ObjcId = msg_send![class!(UIColor), clearColor];
     let () = msg_send![view, setBackgroundColor: clear_color];
@@ -276,6 +280,17 @@ unsafe fn create_makepad_text_view(
     let () = msg_send![view, setClipsToBounds: YES];
     // Drop the red misspelling underline; makepad renders the text itself.
     let () = msg_send![view, setSpellCheckingType: 1i64];
+    // Turn off inline predictions (iOS 17+) and math results (iOS 18+). makepad can't show them,
+    // and they'd count as text that's still being composed.
+    let responds: BOOL = msg_send![view, respondsToSelector: sel!(setInlinePredictionType:)];
+    if responds == YES {
+        let () = msg_send![view, setInlinePredictionType: 1i64];
+    }
+    let responds: BOOL =
+        msg_send![view, respondsToSelector: sel!(setMathExpressionCompletionType:)];
+    if responds == YES {
+        let () = msg_send![view, setMathExpressionCompletionType: 1i64];
+    }
     set_keyboard_appearance(view, native_appearance);
     let () = msg_send![view, setDelegate: view];
     let responds: BOOL = msg_send![view, respondsToSelector: sel!(setFocusEffect:)];
@@ -344,6 +359,9 @@ impl IosApp {
                 edit_menu_interaction: None,
                 keyboard_observer_delegate: None,
                 physical_keyboard_connected,
+                hardware_keys_down: Vec::new(),
+                typed_enters: Vec::new(),
+                latest_typed_enter: None,
                 last_keyboard_config: None,
                 view_controller: None,
                 scene: None,
@@ -1100,7 +1118,6 @@ impl IosApp {
                 let () = msg_send![view, setTextContentType: content_type_const];
                 (*view).set_ivar::<bool>("_is_multiline", config.is_multiline);
                 (*view).set_ivar::<bool>("_submit_on_enter", config.submit_on_enter);
-                (*view).set_ivar::<bool>("_is_read_only", config.is_read_only);
                 let () = msg_send![view, reloadInputViews];
             }
         }
@@ -1465,57 +1482,38 @@ impl IosApp {
     }
 
 
-    pub fn send_return_key() {
-        // Queue Return key event
-        let _ = IOS_APP.try_with(|app| {
-            if let Ok(mut app_ref) = app.try_borrow_mut() {
-                if let Some(ref mut app) = *app_ref {
-                    app.queued_text_events
-                        .push(IosTextInputEvent::KeyEvent(KeyCode::ReturnKey));
-                    app.schedule_text_event_drain();
-                }
+    /// Remembers the press of a hardware Enter key that iOS types into the text view.
+    pub fn add_typed_enter(key_code: KeyCode, modifiers: KeyModifiers, is_composing: bool) {
+        try_with_ios_app(|app| {
+            // An Enter that confirms composed text isn't typed. Once nothing's being composed,
+            // that's what the earlier ones did.
+            if !is_composing {
+                app.typed_enters.retain(|(_, was_composing)| !was_composing);
             }
+            let enter = KeyEvent { key_code, is_repeat: false, modifiers, time: app.time_now() };
+            app.typed_enters.push((enter, is_composing));
+            app.latest_typed_enter = Some(enter);
         });
     }
 
-    /// (is_multiline, submit_on_enter, is_read_only) read off the text view's ivars,
-    /// for the hardware-Enter newline-vs-submit decision. None if the view is gone.
-    pub fn text_view_enter_config() -> Option<(bool, bool, bool)> {
-        let view = IOS_APP
-            .try_with(|app| {
-                app.try_borrow()
-                    .ok()
-                    .and_then(|app_ref| app_ref.as_ref()?.makepad_text_view)
-            })
-            .ok()
-            .flatten()?;
-        unsafe {
-            Some((
-                *(*view).get_ivar::<bool>("_is_multiline"),
-                *(*view).get_ivar::<bool>("_submit_on_enter"),
-                *(*view).get_ivar::<bool>("_is_read_only"),
-            ))
-        }
-    }
-
-    /// Insert a newline into the text view at the caret. A hardware Enter never
-    /// reaches the view's text path, so for newline mode we add it here; it then
-    /// syncs to makepad in-order like typed text instead of going out-of-band.
-    pub fn insert_newline_into_text_view() {
-        let view = IOS_APP
-            .try_with(|app| {
-                app.try_borrow()
-                    .ok()
-                    .and_then(|app_ref| app_ref.as_ref()?.makepad_text_view)
-            })
-            .ok()
-            .flatten();
-        if let Some(view) = view {
-            unsafe {
-                let ns_newline = str_to_nsstring("\n");
-                let () = msg_send![view, insertText: ns_newline];
+    /// Returns the hardware Enter key behind the line break that iOS is typing now, or `None` if it's
+    /// from the soft keyboard.
+    pub fn take_typed_enter() -> Option<KeyEvent> {
+        try_with_ios_app(|app| {
+            // iOS types it right after its press, or later if we're busy, and then again and again
+            // while it's held down.
+            let now = app.time_now();
+            let is_recent = |enter: &KeyEvent| now - enter.time < 3.0;
+            app.typed_enters.retain(|(enter, _)| is_recent(enter));
+            if !app.typed_enters.is_empty() {
+                return Some(app.typed_enters.remove(0).0);
             }
-        }
+            let enter = app.latest_typed_enter.as_mut().filter(|enter| is_recent(enter))?;
+            enter.is_repeat = true;
+            enter.time = now;
+            Some(*enter)
+        })
+        .flatten()
     }
 
     pub fn send_timer_received(nstimer: ObjcId) {

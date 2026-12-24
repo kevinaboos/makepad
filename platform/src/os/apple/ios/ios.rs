@@ -11,7 +11,7 @@ use {
                 VideoSeekableRangesEvent, VideoSource, VideoTextureUpdatedEvent,
                 VideoYuvTexturesReady,
             },
-            CharOffset, Event, FullTextState, KeyEvent, TextInputEvent,
+            CharOffset, Event, FullTextState, TextInputEvent,
             VirtualKeyboardEvent,
         },
         makepad_live_id::*,
@@ -639,7 +639,6 @@ impl Cx {
 
     fn drain_ios_text_events(&mut self) {
         let queued_events = with_ios_app(|app| std::mem::take(&mut app.queued_text_events));
-        let time = with_ios_app(|app| app.time_now());
         for queued_event in queued_events {
             match queued_event {
                 ios_app::IosTextInputEvent::SelectionChanged(text, start, end, composition) => {
@@ -652,26 +651,14 @@ impl Cx {
                         ..Default::default()
                     }));
                 }
-                ios_app::IosTextInputEvent::KeyEvent(key_code) => {
-                    self.call_event_handler(&Event::KeyDown(KeyEvent {
-                        key_code,
-                        is_repeat: false,
-                        modifiers: Default::default(),
-                        time,
-                    }));
-                    self.call_event_handler(&Event::KeyUp(KeyEvent {
-                        key_code,
-                        is_repeat: false,
-                        modifiers: Default::default(),
-                        time,
-                    }));
-                }
             }
         }
     }
 
     fn ios_event_callback(&mut self, event: IosEvent, metal_cx: &mut MetalCx) -> EventFlow {
         self.handle_platform_ops(metal_cx);
+        // What was typed before this event comes first, e.g., before an Enter key that sends it.
+        self.drain_ios_text_events();
 
         // send a mouse up when dragging starts
 
@@ -714,7 +701,6 @@ impl Cx {
                         }
                         self.call_event_handler(&Event::VirtualKeyboard(vk));
                     }
-                    self.drain_ios_text_events();
                     // check signals
                     let internal_signal = SignalToUI::check_and_clear_internal_signal();
                     let ui_signal = SignalToUI::check_and_clear_ui_signal();
@@ -738,7 +724,6 @@ impl Cx {
                     self.handle_permission_events();
                 } else if te.timer_id == ios_app::IOS_TEXT_EVENT_DRAIN_TIMER_ID {
                     with_ios_app(|app| app.text_event_drain_timer_scheduled = false);
-                    self.drain_ios_text_events();
                 } else if te.timer_id == ios_app::IOS_TIME_FPS_TIMER_ID {
                     self.os.time_fps_wake = None;
                 }
@@ -1130,6 +1115,10 @@ impl Cx {
                 self.call_event_handler(&Event::PermissionResult(result))
             }
         }
+
+        // The next key goes straight into iOS's text view, so what this event changed has to be in there
+        // by then, e.g., the text that Enter just sent and cleared.
+        self.handle_platform_ops(metal_cx);
 
         // After every event, drain any pending re-apply. The cheap gate
         // (both flags false) keeps the hot path zero-cost; everything

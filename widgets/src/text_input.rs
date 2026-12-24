@@ -961,6 +961,7 @@ impl TextInput {
                 cursor,
             },
         );
+        self.push_ime_context(cx);
     }
 
     pub fn selected_text(&self) -> &str {
@@ -2006,6 +2007,17 @@ impl TextInput {
         self.draw_bg.redraw(cx);
     }
 
+    /// Sends our text and caret to the platform right away if we're focused.
+    ///
+    /// The next draw would do that too, but until then, what's typed would go into our old text,
+    /// e.g., into a message that was just sent, or to where the caret was before.
+    fn push_ime_context(&mut self, cx: &mut Cx) {
+        let area = self.draw_bg.area();
+        if !area.is_empty() && cx.has_key_focus(area) && !self.is_read_only {
+            self.update_ime_context(cx);
+        }
+    }
+
     fn update_ime_context(&mut self, cx: &mut Cx) {
         if self.has_composition() {
             return;
@@ -2445,12 +2457,7 @@ impl Widget for TextInput {
         self.laidout_text = None;
         self.draw_bg.redraw(cx);
         self.check_text_is_empty(cx, Animate::Yes);
-        // The next draw would send this to the platform too, but until then, a keyboard app would add
-        // what's typed to our old text, e.g., to a message that was just sent.
-        let area = self.draw_bg.area();
-        if !area.is_empty() && cx.has_key_focus(area) && !self.is_read_only {
-            self.update_ime_context(cx);
-        }
+        self.push_ime_context(cx);
     }
 
     fn draw_walk(&mut self, cx: &mut Cx2d, _scope: &mut Scope, walk: Walk) -> DrawStep {
@@ -3466,6 +3473,11 @@ impl Widget for TextInput {
                 cx.widget_action(uid, TextInputAction::KeyDownUnhandled(event));
             }
             _ => {}
+        }
+
+        // A key may have changed our text or moved our caret.
+        if let Event::KeyDown(_) = event {
+            self.push_ime_context(cx);
         }
     }
 }

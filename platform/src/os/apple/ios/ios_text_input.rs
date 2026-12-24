@@ -19,7 +19,7 @@ use crate::{
 };
 
 // Import shared iOS helpers from ios_delegates.
-use super::ios_delegates::dispatch_makepad_key_code;
+use super::ios_delegates::{dispatch_makepad_key_code, set_hardware_key_down};
 
 /// Convert two UTF-16 indices to character offsets in a single pass.
 /// Assumes end >= start.
@@ -127,6 +127,7 @@ unsafe fn nav_key_code_for_input(input: ObjcId) -> KeyCode {
         (UIKeyInputRightArrow, KeyCode::ArrowRight),
         (UIKeyInputUpArrow, KeyCode::ArrowUp),
         (UIKeyInputDownArrow, KeyCode::ArrowDown),
+        (UIKeyInputEscape, KeyCode::Escape),
         (doc.home, KeyCode::Home),
         (doc.end, KeyCode::End),
         (doc.page_up, KeyCode::PageUp),
@@ -184,6 +185,14 @@ unsafe fn build_nav_key_commands() -> ObjcId {
             add_nav_key_command(array, input, mask);
         }
     }
+    // Escape doesn't get that priority, as the keyboard also uses it, to dismiss an autocorrection.
+    let escape: ObjcId = msg_send![
+        class!(UIKeyCommand),
+        keyCommandWithInput: UIKeyInputEscape
+        modifierFlags: 0u64
+        action: sel!(handleMakepadKeyCommand:)
+    ];
+    let () = msg_send![array, addObject: escape];
     array
 }
 
@@ -198,6 +207,12 @@ unsafe fn handle_nav_key_command(sender: ObjcId) {
     }
     let modifier_flags: u64 = msg_send![sender, modifierFlags];
     let modifiers = crate::os::apple::apple_util::key_modifiers_from_flags(modifier_flags);
+    if key_code == KeyCode::Escape {
+        // Its release comes with the view's presses, so a held Escape repeats like on other platforms.
+        set_hardware_key_down(key_code, true);
+        dispatch_makepad_key_code(key_code, modifiers, true);
+        return;
+    }
     // Balanced down/up keeps keys_down clean (mirrors the floating cursor).
     dispatch_makepad_key_code(key_code, modifiers, true);
     dispatch_makepad_key_code(key_code, modifiers, false);
@@ -225,7 +240,6 @@ pub fn define_makepad_text_view() -> *const Class {
     // Whether the focused makepad field is multiline (set by configure_keyboard).
     decl.add_ivar::<bool>("_is_multiline");
     decl.add_ivar::<bool>("_submit_on_enter");
-    decl.add_ivar::<bool>("_is_read_only");
     // Set true while makepad is pushing text in (set_ime_text); the delegate
     // callbacks that push triggers must not echo straight back to makepad.
     decl.add_ivar::<BOOL>("programmatic_update");
@@ -379,9 +393,8 @@ pub fn define_makepad_text_view() -> *const Class {
     extern "C" fn text_view_did_change_selection(this: &Object, _: Sel, _tv: ObjcId) {
         unsafe { forward_state_to_makepad(this) }
     }
-    // Route Return through makepad's submit/newline logic (should_submit) rather
-    // than letting the text view insert a raw newline; if makepad decides newline,
-    // it comes back via set_ime_text.
+    // A Return or Enter key comes in here as a line break, after everything typed before it, including
+    // autocorrections. We let the view type it, or send makepad the key if it submits the field.
     extern "C" fn should_change_text(
         this: &Object,
         _: Sel,
@@ -393,13 +406,25 @@ pub fn define_makepad_text_view() -> *const Class {
             if text != nil {
                 let s = nsstring_to_string(text);
                 if s == "\n" {
-                    // Multiline newlines insert into the view (soft keyboard here,
-                    // hardware via insertText) so they sync in-order; single-line submits.
                     let is_multiline: bool = *this.get_ivar::<bool>("_is_multiline");
-                    if is_multiline {
+                    let submit_on_enter: bool = *this.get_ivar::<bool>("_submit_on_enter");
+                    // A soft keyboard's Return only submits a single-line field.
+                    let hardware_enter = IosApp::take_typed_enter();
+                    let is_submit = !is_multiline
+                        || (submit_on_enter
+                            && hardware_enter.is_some_and(|enter| !enter.modifiers.any()));
+                    if !is_submit {
                         return YES;
                     }
-                    IosApp::send_return_key();
+                    // A held Enter only submits once.
+                    if !hardware_enter.is_some_and(|enter| enter.is_repeat) {
+                        let (key_code, modifiers) = hardware_enter
+                            .map_or((KeyCode::ReturnKey, Default::default()), |enter| {
+                                (enter.key_code, enter.modifiers)
+                            });
+                        dispatch_makepad_key_code(key_code, modifiers, true);
+                        dispatch_makepad_key_code(key_code, modifiers, false);
+                    }
                     return NO;
                 }
                 if s == "\t" {
@@ -414,8 +439,15 @@ pub fn define_makepad_text_view() -> *const Class {
 
     // Hardware arrow/doc-nav auto-repeat: these UIKeyCommands win over the
     // UITextView's native nav, so arrows route through makepad and UIKit repeats them.
-    extern "C" fn key_commands(_this: &Object, _: Sel) -> ObjcId {
-        unsafe { build_nav_key_commands() }
+    // While text is being composed, those keys choose a candidate instead.
+    extern "C" fn key_commands(this: &Object, _: Sel) -> ObjcId {
+        unsafe {
+            let marked_range: ObjcId = msg_send![this, markedTextRange];
+            if marked_range != nil {
+                return nil;
+            }
+            build_nav_key_commands()
+        }
     }
 
     extern "C" fn handle_makepad_key_command(_this: &Object, _: Sel, sender: ObjcId) {

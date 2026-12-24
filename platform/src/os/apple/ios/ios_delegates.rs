@@ -181,28 +181,79 @@ fn text_input_is_first_responder() -> bool {
     .unwrap_or(false)
 }
 
-unsafe fn makepad_key_press(press: ObjcId) -> Option<(KeyCode, crate::event::KeyModifiers)> {
+/// Whether the keyboard is still composing text in the focused text field, e.g., Chinese or Japanese.
+fn is_composing_text() -> bool {
+    try_with_ios_app(|app| {
+        app.makepad_text_view
+            .map(|view| unsafe {
+                let marked_range: ObjcId = msg_send![view, markedTextRange];
+                marked_range != nil
+            })
+            .unwrap_or(false)
+    })
+    .unwrap_or(false)
+}
+
+fn is_enter_key(key_code: KeyCode) -> bool {
+    matches!(key_code, KeyCode::ReturnKey | KeyCode::NumpadEnter)
+}
+
+/// Returns the key and modifiers of a hardware-keyboard press or release, or `None` for an unknown key.
+unsafe fn hardware_key(press: ObjcId) -> Option<(KeyCode, KeyModifiers)> {
     let key: ObjcId = msg_send![press, key];
     if key == nil {
         return None;
     }
     let flags: u64 = msg_send![key, modifierFlags];
     let modifiers = key_modifiers_from_flags(flags);
-    let usage: u64 = msg_send![key, keyCode];
-    let key_code = hid_usage_to_key_code(usage);
-    let is_enter = key_code == KeyCode::ReturnKey || key_code == KeyCode::NumpadEnter;
-    let is_tab = key_code == KeyCode::Tab;
-    if (!is_enter && !is_tab && !modifiers.logo && !is_hardware_navigation_key(key_code)) || key_code.is_unknown() {
-        None
+    // iOS also reports Command+Period as Escape, as many iPad keyboards don't have that key.
+    let characters: ObjcId = msg_send![key, charactersIgnoringModifiers];
+    let is_escape: BOOL = msg_send![characters, isEqualToString: UIKeyInputEscape];
+    let key_code = if is_escape == YES {
+        KeyCode::Escape
     } else {
-        Some((key_code, modifiers))
-    }
+        let usage: u64 = msg_send![key, keyCode];
+        hid_usage_to_key_code(usage)
+    };
+    (!key_code.is_unknown()).then_some((key_code, modifiers))
 }
 
-// Dispatches hardware-keyboard presses we handle (Return/NumpadEnter,
-// navigation keys, and Command shortcuts) as Makepad events. The first pass
-// verifies the whole UIPresses set is consumable; otherwise callers should
-// forward the event to UIKit instead of partially dispatching it.
+/// Whether a hardware key's press or release is ours, rather than for UIKit.
+///
+/// A focused text field's view needs most keys for its text, so only the ones that do something else
+/// are ours, plus Escape, which comes as a key command. Without a focused text field, every key is ours.
+fn is_our_key(
+    key_code: KeyCode,
+    modifiers: KeyModifiers,
+    is_down: bool,
+    is_text_input_focused: bool,
+) -> bool {
+    if !is_down {
+        // A release goes where its press went, as the focus can change in between.
+        return try_with_ios_app(|app| app.hardware_keys_down.contains(&key_code)).unwrap_or(false);
+    }
+    // Every key is for the text that's being composed, e.g., Enter confirms it and Escape cancels it.
+    if is_composing_text() {
+        return false;
+    }
+    !is_text_input_focused
+        || modifiers.logo
+        || is_hardware_navigation_key(key_code)
+        || key_code == KeyCode::Tab
+        // UIKit types an Enter key itself, but not with Control.
+        || (is_enter_key(key_code) && modifiers.control)
+}
+
+/// Remembers whether a hardware key is down whose press we handled, as its release is then ours too.
+pub(crate) fn set_hardware_key_down(key_code: KeyCode, is_down: bool) {
+    try_with_ios_app(|app| {
+        app.hardware_keys_down.retain(|key| *key != key_code);
+        if is_down {
+            app.hardware_keys_down.push(key_code);
+        }
+    });
+}
+
 pub fn dispatch_makepad_key_code(key_code: KeyCode, modifiers: KeyModifiers, is_down: bool) -> bool {
     if key_code.is_unknown() {
         return false;
@@ -249,11 +300,16 @@ pub fn dispatch_makepad_key_code(key_code: KeyCode, modifiers: KeyModifiers, is_
     true
 }
 
+// Dispatches the hardware-keyboard presses that are ours (see `is_our_key`) as
+// Makepad events. The first pass verifies the whole UIPresses set is consumable;
+// otherwise callers should forward the event to UIKit instead of partially
+// dispatching it.
 pub unsafe fn dispatch_hardware_key_presses(
     presses: ObjcId,
     is_down: bool,
     dispatch_navigation: bool,
 ) -> bool {
+    let is_text_input_focused = text_input_is_first_responder();
     let enumerator: ObjcId = msg_send![presses, objectEnumerator];
     let mut saw_press = false;
     loop {
@@ -262,7 +318,13 @@ pub unsafe fn dispatch_hardware_key_presses(
             break;
         }
         saw_press = true;
-        if makepad_key_press(press).is_none() {
+        let Some((key_code, modifiers)) = hardware_key(press) else {
+            return false;
+        };
+        if !is_our_key(key_code, modifiers, is_down, is_text_input_focused) {
+            if is_down && is_enter_key(key_code) {
+                IosApp::add_typed_enter(key_code, modifiers, is_composing_text());
+            }
             return false;
         }
     }
@@ -277,35 +339,16 @@ pub unsafe fn dispatch_hardware_key_presses(
         if press == nil {
             break;
         }
-        let Some((key_code, modifiers)) = makepad_key_press(press) else {
+        let Some((key_code, modifiers)) = hardware_key(press) else {
             continue;
         };
-        if is_keycommand_nav_key(key_code) && text_input_is_first_responder() {
+        if is_down && is_keycommand_nav_key(key_code) && is_text_input_focused {
             continue;
         }
         if !dispatch_navigation && is_hardware_navigation_key(key_code) {
             continue;
         }
-        if key_code == KeyCode::ReturnKey || key_code == KeyCode::NumpadEnter {
-            // Hardware Enter only reaches this path (never the view's text delegate).
-            // Newline mode: insert into the view so it syncs in-order; submit dispatches.
-            if let Some((is_multiline, submit_on_enter, is_read_only)) =
-                IosApp::text_view_enter_config()
-            {
-                let is_newline = is_multiline
-                    && !modifiers.is_primary()
-                    && !(submit_on_enter && !modifiers.any());
-                if is_newline {
-                    // A read-only field's view rejects edits; swallow the newline so the
-                    // view never desyncs from makepad (which rejects the read-only edit).
-                    if is_down && !is_read_only {
-                        IosApp::insert_newline_into_text_view();
-                    }
-                    handled_press = true;
-                    continue;
-                }
-            }
-        }
+        set_hardware_key_down(key_code, is_down);
         dispatch_makepad_key_code(key_code, modifiers, is_down);
         handled_press = true;
     }
