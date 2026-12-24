@@ -131,7 +131,8 @@ public class MakepadInputConnection extends BaseInputConnection {
             || keyCode == KeyEvent.KEYCODE_MOVE_HOME
             || keyCode == KeyEvent.KEYCODE_MOVE_END
             || keyCode == KeyEvent.KEYCODE_PAGE_UP
-            || keyCode == KeyEvent.KEYCODE_PAGE_DOWN;
+            || keyCode == KeyEvent.KEYCODE_PAGE_DOWN
+            || keyCode == KeyEvent.KEYCODE_TAB;
     }
 
     // Clear sent buffer (e.g., after applying genuine Rust update)
@@ -422,6 +423,13 @@ public class MakepadInputConnection extends BaseInputConnection {
 
     @Override
     public boolean commitText(CharSequence text, int newCursorPosition) {
+        // Some keyboard apps type their Tab key as a character instead of sending a key event.
+        if (TextUtils.equals(text, "\t")) {
+            MakepadNative.surfaceOnKeyDown(KeyEvent.KEYCODE_TAB, 0, false);
+            MakepadNative.surfaceOnKeyUp(KeyEvent.KEYCODE_TAB, 0);
+            return true;
+        }
+
         // Filter input based on input mode (e.g., prevent emojis in numeric fields)
         CharSequence filtered = filterInput(text);
         if (filtered == null) {

@@ -657,8 +657,10 @@ class MakepadSurface
         // Like Android's own text fields, we insert a key's character when it's pressed, not released.
         // If the keyboard app inserts it for a physical key, we don't get that press, only its release.
         // Return isn't a character here, since its key event already submits or inserts a newline.
+        // Neither is Tab, which moves to the next text field.
         boolean isReturn = keyCode == KeyEvent.KEYCODE_ENTER || keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER;
-        if (event.getAction() != KeyEvent.ACTION_UP && !isReturn) {
+        boolean isTab = keyCode == KeyEvent.KEYCODE_TAB;
+        if (event.getAction() != KeyEvent.ACTION_UP && !isReturn && !isTab) {
             int character = event.getUnicodeChar();
             if (character == 0) {
                 String characters = event.getCharacters();
