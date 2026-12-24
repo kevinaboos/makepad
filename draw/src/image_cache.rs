@@ -221,9 +221,11 @@ const MAX_IMAGE_FRAMES: usize = 4096;
 const MAX_SVG_SNIFF_BYTES: usize = 4096;
 
 fn decoder_options() -> DecoderOptions {
+    // We check the size ourselves once a decoder has read the headers, see `checked_pixel_count()`.
+    // The decoders' own limits only return a text, so nobody could tell that the image is too large.
     DecoderOptions::default()
-        .set_max_width(MAX_IMAGE_DIMENSION)
-        .set_max_height(MAX_IMAGE_DIMENSION)
+        .set_max_width(usize::MAX)
+        .set_max_height(usize::MAX)
 }
 
 fn png_decoder_options() -> DecoderOptions {
@@ -243,7 +245,10 @@ fn checked_pixel_count_with_limit(
     height: usize,
     max_decoded_bytes: usize,
 ) -> Result<usize, ImageError> {
-    if width == 0 || height == 0 || width > MAX_IMAGE_DIMENSION || height > MAX_IMAGE_DIMENSION {
+    if width == 0 || height == 0 {
+        return Err(ImageError::EmptyData);
+    }
+    if width > MAX_IMAGE_DIMENSION || height > MAX_IMAGE_DIMENSION {
         return Err(ImageError::DimensionsTooLarge { width, height });
     }
     let pixels = width
@@ -880,6 +885,8 @@ impl ImageBuffer {
 pub enum ImageCacheEntry {
     Loaded(Texture),
     Loading(usize, usize),
+    /// It couldn't be decoded, for the given reason.
+    Failed(Arc<ImageError>),
 }
 
 #[derive(Debug)]
@@ -944,7 +951,7 @@ impl ImageCache {
         self.map.remove(image_path)
     }
 
-    /// Drop `Loaded` entries once the cache exceeds its cap. This is safe because widgets keep
+    /// Drop `Loaded` and `Failed` entries once the cache exceeds its cap. This is safe because widgets keep
     /// their own clone of any texture they're currently displaying (via `set_texture`), so
     /// eviction never affects a visible image — a later *fresh* request for an evicted path
     /// simply re-loads it. In-flight `Loading` entries are preserved so decode work isn't
@@ -958,7 +965,7 @@ impl ImageCache {
         let to_remove: Vec<PathBuf> = self
             .map
             .iter()
-            .filter(|(_, e)| matches!(e, ImageCacheEntry::Loaded(_)))
+            .filter(|(_, e)| !matches!(e, ImageCacheEntry::Loading(..)))
             .map(|(k, _)| k.clone())
             .take(excess)
             .collect();
@@ -984,6 +991,8 @@ pub enum ImageError {
     UnsupportedFormat,
     Http(String),
     Worker(String),
+    /// It couldn't be decoded before, for the given reason, so we didn't try again.
+    DecodeFailed(Arc<ImageError>),
 }
 
 pub enum AsyncLoadResult {
@@ -2350,7 +2359,7 @@ pub fn process_async_image_load(
         if pending_decode.is_some_and(|pending_decode| has_enough_pixels(cx, &texture, pending_decode.drawn_size)) {
             cx.get_global::<ImageCache>().pending_decodes.remove(image_path);
         }
-    } else {
+    } else if let Err(error) = result {
         if image_decode_debug_enabled() {
             log!(
                 "ImageCache: gpu_commit key={} skipped (decode error)",
@@ -2361,7 +2370,11 @@ pub fn process_async_image_load(
         cache.pending_decodes.remove(image_path);
         // An image that's already decoded (with fewer pixels) stays cached.
         if matches!(cache.map.get(image_path), Some(ImageCacheEntry::Loading(..))) {
-            cache.map.remove(image_path);
+            match error {
+                // It didn't get to run, which says nothing about the image.
+                ImageError::Worker(_) => cache.map.remove(image_path),
+                error => cache.map.insert(image_path.into(), ImageCacheEntry::Failed(Arc::new(error))),
+            };
         }
     }
 }
@@ -2425,6 +2438,15 @@ pub fn load_image_from_cache(cx: &mut Cx, image_path: &Path) -> Option<Texture> 
     }
 }
 
+/// Returns the reason why the image at `image_path` couldn't be decoded, if we tried that before.
+pub fn get_decode_failure(cx: &mut Cx, image_path: &Path) -> Option<ImageError> {
+    ensure_image_cache_inner(cx);
+    match cx.get_global::<ImageCache>().map.get(image_path) {
+        Some(ImageCacheEntry::Failed(error)) => Some(ImageError::DecodeFailed(error.clone())),
+        _ => None,
+    }
+}
+
 fn read_image_file_limited(image_path: &Path) -> Result<Vec<u8>, ImageError> {
     if let Ok(metadata) = std::fs::metadata(image_path) {
         if metadata.len() > MAX_IMAGE_DECODED_BYTES as u64 {
@@ -2462,6 +2484,8 @@ where
 
 /// Like [`load_image_from_data_async`], but decodes the image with just enough pixels to be drawn
 /// `drawn_size` pixels big (or all of them if `None`), unless it's cached or decoding with that many.
+///
+/// An image that couldn't be decoded isn't tried again until it's evicted from the cache.
 pub fn load_image_from_data_async_at_size<D>(
     cx: &mut Cx,
     image_path: &Path,
@@ -2474,6 +2498,9 @@ where
     ensure_image_cache_inner(cx);
     // It's wanted again, so it stays cached once its decode lands.
     cx.get_global::<ImageCache>().evicted_while_decoding.remove(image_path);
+    if let Some(error) = get_decode_failure(cx, image_path) {
+        return Err(error);
+    }
     if let Some(result) = get_cached_load_result(cx, image_path, drawn_size) {
         return Ok(result);
     }
@@ -2506,7 +2533,15 @@ where
     let force_sync = gpusim_mode_enabled();
 
     if force_sync {
-        let image = decode_image_buffer(image_path, bytes, drawn_size)?;
+        let image = decode_image_buffer(image_path, bytes, drawn_size).map_err(|error| {
+            let error = Arc::new(error);
+            // An image that's already decoded (with fewer pixels) stays cached.
+            cx.get_global::<ImageCache>()
+                .map
+                .entry(image_path.into())
+                .or_insert_with(|| ImageCacheEntry::Failed(error.clone()));
+            ImageError::DecodeFailed(error)
+        })?;
         let texture = image.into_new_texture(cx);
         cx.get_global::<ImageCache>()
             .insert_loaded(image_path.into(), texture);
@@ -2573,6 +2608,10 @@ pub fn load_image_file_by_path_async(
         return Ok(result);
     }
     let data = read_image_file_limited(image_path)?;
+    // The file may have changed since it couldn't be decoded, so we do try it again.
+    if get_decode_failure(cx, image_path).is_some() {
+        cx.get_global::<ImageCache>().map.remove(image_path);
+    }
     load_image_from_data_async(cx, image_path, Arc::new(data))
 }
 
