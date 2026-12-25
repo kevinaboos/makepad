@@ -2528,6 +2528,8 @@ pub struct D3d11Cx {
     /// Once-per-outage latch for failures the device itself says it survived, so a call site
     /// that runs every frame cannot fill the log.
     other_error_logged: Cell<bool>,
+    /// Whether the device was created with support for video, see [`Self::new`].
+    video_support: bool,
 }
 
 impl D3d11Cx {
@@ -2535,8 +2537,8 @@ impl D3d11Cx {
     ///
     /// Fallible because recovery calls it while the display driver may still be restarting,
     /// when `EnumAdapters` and `D3D11CreateDevice` fail transiently for a few hundred
-    /// milliseconds. Every argument is a literal, so nothing here depends on retained state.
-    fn create_device_tier() -> windows_core::Result<(
+    /// milliseconds.
+    fn create_device_tier(video_support: bool) -> windows_core::Result<(
         IDXGIFactory2,
         ID3D11Device,
         ID3D11DeviceContext,
@@ -2555,7 +2557,8 @@ impl D3d11Cx {
                 &adapter,
                 D3D_DRIVER_TYPE_UNKNOWN,
                 HMODULE(std::ptr::null_mut()),
-                D3D11_CREATE_DEVICE_FLAG(0x800 | 0x20), // VIDEO_SUPPORT | BGRA_SUPPORT
+                // BGRA_SUPPORT, and VIDEO_SUPPORT if needed
+                D3D11_CREATE_DEVICE_FLAG(0x20 | if video_support { 0x800 } else { 0 }),
                 Some(&[D3D_FEATURE_LEVEL_11_0]),
                 D3D11_SDK_VERSION,
                 Some(&mut device),
@@ -2585,8 +2588,16 @@ impl D3d11Cx {
     }
 
     pub fn new() -> D3d11Cx {
-        let (factory, device, context, query) =
-            Self::create_device_tier().expect("D3D11: could not create the initial device");
+        // On a computer without a graphics driver, like many virtual machines, Windows draws in
+        // software. It refuses to create a device with support for video there.
+        let mut video_support = true;
+        let (factory, device, context, query) = Self::create_device_tier(video_support)
+            .or_else(|e| {
+                crate::log!("D3D11: no device with support for video, trying without it: {e}");
+                video_support = false;
+                Self::create_device_tier(video_support)
+            })
+            .expect("D3D11: could not create the initial device");
         D3d11Cx {
             device,
             context,
@@ -2594,14 +2605,18 @@ impl D3d11Cx {
             query,
             device_lost: Cell::new(false),
             other_error_logged: Cell::new(false),
+            video_support,
         }
     }
 
     /// Replaces the four COM handles with a freshly created device tier, leaving the rest of
     /// the struct alone. `false` means the driver is not ready yet and the caller should retry
     /// on a later tick.
+    ///
+    /// This doesn't try again without support for video, unlike [`Self::new`]. While a graphics
+    /// driver restarts, that could end up with Windows' slow software drawing.
     pub fn recreate_device(&mut self) -> bool {
-        match Self::create_device_tier() {
+        match Self::create_device_tier(self.video_support) {
             Ok((factory, device, context, query)) => {
                 self.factory = factory;
                 self.device = device;
