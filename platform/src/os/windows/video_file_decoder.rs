@@ -10,12 +10,14 @@ use {
         os::windows::video_file_encoder::{ensure_media_foundation, hr_err, to_wide},
         video_file::{
             DecodedAudioChunk, DecodedVideoFrame, VideoFileCodec, VideoFileError, VideoFileInfo,
+            windows_mf_functions::{
+                MFCreateAttributes, MFCreateMediaType, MFCreateSourceReaderFromURL,
+            },
         },
         windows::{
             core::PCWSTR,
             Win32::Media::MediaFoundation::{
                 IMFSample, IMFSourceReader, MFAudioFormat_PCM,
-                MFCreateAttributes, MFCreateMediaType, MFCreateSourceReaderFromURL,
                 MFMediaType_Audio, MFMediaType_Video, MFVideoFormat_H264, MFVideoFormat_HEVC,
                 MFVideoFormat_NV12, MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT,
                 MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_DEFAULT_STRIDE,

@@ -24,6 +24,9 @@ use {
         },
         gpu_texture::with_media_d3d11_lock,
         thread::SignalToUI,
+        video_file::windows_mf_functions::{
+            MFCreateAttributes, MFCreateDXGIDeviceManager, MFShutdown, MFStartup,
+        },
         windows::{
             core::{Interface, BSTR, IUnknown},
             Win32::{
@@ -40,8 +43,7 @@ use {
                 },
                 Media::MediaFoundation::{
                     IMFDXGIDeviceManager, IMFMediaEngine, IMFMediaEngineClassFactory,
-                    MFARGB, MFCreateAttributes, MFCreateDXGIDeviceManager,
-                    MFShutdown, MFStartup, CLSID_MFMediaEngineClassFactory, MFSTARTUP_FULL,
+                    MFARGB, CLSID_MFMediaEngineClassFactory, MFSTARTUP_FULL,
                     MF_MEDIA_ENGINE_CALLBACK, MF_MEDIA_ENGINE_DXGI_MANAGER,
                     MF_MEDIA_ENGINE_EVENT_CANPLAY, MF_MEDIA_ENGINE_EVENT_ENDED,
                     MF_MEDIA_ENGINE_EVENT_ERROR, MF_MEDIA_ENGINE_EVENT_FORMATCHANGE,

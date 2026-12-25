@@ -168,6 +168,9 @@ mod windows_encoder;
 #[cfg(target_os = "windows")]
 mod windows_decoder;
 #[cfg(target_os = "windows")]
+#[doc(hidden)]
+pub mod windows_mf_functions;
+#[cfg(target_os = "windows")]
 mod windows_mft;
 #[cfg(target_os = "windows")]
 mod windows_stream_encoder;

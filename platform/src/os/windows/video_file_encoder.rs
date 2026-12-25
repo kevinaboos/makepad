@@ -12,15 +12,18 @@ use {
         video_file::{
             nv12, PcmAudioTrackOptions, VideoFileCodec, VideoFileEncoderOptions, VideoFileError,
             VideoTransformInfo,
+            windows_mf_functions::{
+                MFCreateAttributes, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
+                MFCreateSinkWriterFromURL, MFStartup,
+            },
         },
         windows::{
             core::{Interface, GUID, PCWSTR, PWSTR},
             Win32::Media::MediaFoundation::{
                 eAVEncH264VProfile_Main, eAVEncH265VProfile_Main_420_8, IMFAttributes,
                 IMFByteStream, IMFMediaBuffer, IMFSample, IMFSinkWriter, IMFSinkWriterEx,
-                IMFTransform, MFAudioFormat_AAC, MFAudioFormat_PCM, MFCreateAttributes,
-                MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
-                MFCreateSinkWriterFromURL, MFMediaType_Audio, MFMediaType_Video, MFStartup,
+                IMFTransform, MFAudioFormat_AAC, MFAudioFormat_PCM, MFMediaType_Audio,
+                MFMediaType_Video,
                 MFTranscodeContainerType_MPEG4, MFVideoFormat_H264, MFVideoFormat_HEVC,
                 MFVideoFormat_NV12, MFVideoInterlace_Progressive, MFT_CATEGORY_VIDEO_ENCODER,
                 MFT_ENUM_HARDWARE_URL_Attribute, MFT_FRIENDLY_NAME_Attribute,

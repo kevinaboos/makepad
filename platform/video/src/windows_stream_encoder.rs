@@ -39,6 +39,7 @@
 use crate::annex_b;
 use crate::stream_encoder::{EncodedPacket, StreamVideoCodec, VideoStreamEncoderOptions};
 use crate::windows_encoder::{ensure_media_foundation, hr_err};
+use crate::windows_mf_functions::{MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample};
 use crate::windows_mft::{
     self, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
     MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MF_E_TRANSFORM_NEED_MORE_INPUT,
@@ -48,7 +49,7 @@ use std::collections::VecDeque;
 use windows::{
     core::GUID,
     Win32::Media::MediaFoundation::{
-        IMFSample, IMFTransform, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video,
+        IMFSample, IMFTransform, MFMediaType_Video,
         MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoInterlace_Progressive, MF_MT_AVG_BITRATE,
         MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
         MF_MT_SUBTYPE,

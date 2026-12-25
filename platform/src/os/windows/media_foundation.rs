@@ -5,6 +5,9 @@ use {
         thread::SignalToUI,
         video::*,
         video_encode::camera_video_encoder::VideoEncoder,
+        video_file::windows_mf_functions::{
+            MFCreateAttributes, MFCreateSourceReaderFromMediaSource, MFEnumDeviceSources,
+        },
         windows::{
             core::{
                 AsImpl,
@@ -22,7 +25,6 @@ use {
             Win32::Media::MediaFoundation::{
                 IMFActivate, IMFMediaEvent, IMFMediaSource, IMFMediaType, IMFSample,
                 IMFSourceReader, IMFSourceReaderCallback, IMFSourceReaderCallback_Impl,
-                MFCreateAttributes, MFCreateSourceReaderFromMediaSource, MFEnumDeviceSources,
                 MFVideoFormat_MJPG, MFVideoFormat_NV12, MFVideoFormat_RGB24, MFVideoFormat_YUY2,
                 MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
                 MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
@@ -310,7 +312,11 @@ impl MediaFoundationAccess {
     pub fn get_updated_descs(&mut self) -> Vec<VideoInputDesc> {
         unsafe {
             let mut attributes = None;
-            MFCreateAttributes(&mut attributes, 1).unwrap();
+            if let Err(e) = MFCreateAttributes(&mut attributes, 1) {
+                // For example, the "N" editions of Windows don't have Media Foundation.
+                crate::error!("Can't look for cameras: {e}");
+                return Vec::new();
+            }
             let attributes = attributes.unwrap();
             attributes
                 .SetGUID(
@@ -321,8 +327,16 @@ impl MediaFoundationAccess {
 
             let mut activate: *mut Option<IMFActivate> = 0 as *mut _;
             let mut count = 0;
-            MFEnumDeviceSources(&attributes, &mut activate, &mut count).unwrap();
-            let devices = std::slice::from_raw_parts(activate, count as usize);
+            if let Err(e) = MFEnumDeviceSources(&attributes, &mut activate, &mut count) {
+                crate::error!("Can't look for cameras: {e}");
+                return Vec::new();
+            }
+            // Without any cameras, there's no list.
+            let devices = if activate.is_null() {
+                &[]
+            } else {
+                std::slice::from_raw_parts(activate, count as usize)
+            };
 
             for input in &mut self.inputs {
                 input.destroy_after_update = true;
@@ -382,7 +396,13 @@ impl MediaFoundationAccess {
                     let mut media_types = Vec::new();
                     let source: IMFMediaSource = device.ActivateObject().unwrap();
                     let source_reader =
-                        MFCreateSourceReaderFromMediaSource(&source, &attributes).unwrap();
+                        match MFCreateSourceReaderFromMediaSource(&source, &attributes) {
+                            Ok(source_reader) => source_reader,
+                            Err(e) => {
+                                crate::error!("Can't use the camera {name:?}: {e}");
+                                continue;
+                            }
+                        };
                     let mut index = 0;
 
                     while let Ok(media_type) = source_reader

@@ -8,14 +8,16 @@
 use {
     crate::{
         windows_encoder::{ensure_media_foundation, hr_err, to_wide},
+        windows_mf_functions::{
+            MFCreateAttributes, MFCreateMFByteStreamOnStream, MFCreateMediaType,
+            MFCreateSourceReaderFromByteStream, MFCreateSourceReaderFromURL,
+        },
         DecodedAudioChunk, DecodedVideoFrame, VideoFileCodec, VideoFileError, VideoFileInfo,
     },
     windows::{
         core::{GUID, PCWSTR},
         Win32::Media::MediaFoundation::{
             IMFSample, IMFSourceReader, MFAudioFormat_PCM,
-            MFCreateAttributes, MFCreateMFByteStreamOnStream, MFCreateMediaType,
-            MFCreateSourceReaderFromByteStream, MFCreateSourceReaderFromURL,
             MFMediaType_Audio, MFMediaType_Video, MFVideoFormat_H264, MFVideoFormat_HEVC,
             MFVideoFormat_NV12, MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT,
             MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_DEFAULT_STRIDE,

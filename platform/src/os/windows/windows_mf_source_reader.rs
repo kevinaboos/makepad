@@ -20,6 +20,10 @@ use {
         texture::{CxTexturePool, TextureId},
         thread::SignalToUI,
         video_decode::yuv::YuvColorMatrix,
+        video_file::windows_mf_functions::{
+            MFCreateAttributes, MFCreateDXGIDeviceManager, MFCreateMediaType,
+            MFCreateSourceReaderFromURL, MFShutdown, MFStartup,
+        },
         windows::{
             core::{Interface, GUID, PCWSTR},
             Win32::{
@@ -37,10 +41,9 @@ use {
                     KernelStreaming::WAVE_FORMAT_EXTENSIBLE,
                     MediaFoundation::{
                         IMFAttributes, IMFDXGIBuffer, IMFDXGIDeviceManager, IMFMediaType, IMFSample,
-                        IMFSourceReader, MFAudioFormat_Float, MFCreateAttributes,
-                        MFCreateDXGIDeviceManager, MFCreateMediaType, MFCreateSourceReaderFromURL,
+                        IMFSourceReader, MFAudioFormat_Float,
                         MFMediaType_Audio, MFMediaType_Video, MFNominalRange_0_255,
-                        MFNominalRange_16_235, MFShutdown, MFStartup, MFVideoFormat_NV12,
+                        MFNominalRange_16_235, MFVideoFormat_NV12,
                         MFVideoTransferMatrix_BT2020_10, MFVideoTransferMatrix_BT2020_12,
                         MFVideoTransferMatrix_BT601, MFVideoTransferMatrix_BT709,
                         MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE,
