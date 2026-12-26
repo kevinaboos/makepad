@@ -322,6 +322,8 @@ pub struct Device {
     waiters: Arc<Mutex<Vec<(u64, crate::completion::CompletionReply)>>>,
     pub mailbox: Mailbox,
     pub compiles: Arc<Compiles>,
+    /// The folder of precompiled shader libraries in the app's bundle, if it ships one.
+    pub precompiled: Option<String>,
     alloc_tx: Option<SyncSender<AllocJob>>,
     alloc_thread: Option<std::thread::JoinHandle<()>>,
     submit_tx: Option<SyncSender<Submission>>,
@@ -447,6 +449,7 @@ impl Device {
             peak_in_flight: 0,
             mailbox,
             compiles: Compiles::new(alloc_tx.clone(), std::thread::available_parallelism().map_or(4, |n| n.get())),
+            precompiled: crate::bundle_resource_dir().map(|dir| format!("{dir}/makepad_metal_shaders")).filter(|dir| std::path::Path::new(dir).is_dir()),
             alloc_tx: Some(alloc_tx),
             alloc_thread: Some(alloc_thread),
             submit_tx: Some(submit_tx),
