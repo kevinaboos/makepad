@@ -171,6 +171,10 @@ impl State {
             }
             return;
         }
+        // Alt starts shortcuts too, so it types nothing (AltGr is another modifier)
+        if mods & raw::MOD_ALT != 0 {
+            return;
+        }
         if self.text.is_some() && self.input.ime.suppresses_wl_keyboard_text(key) {
             return;
         }
