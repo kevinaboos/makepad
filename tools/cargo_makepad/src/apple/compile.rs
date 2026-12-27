@@ -351,6 +351,25 @@ pub fn list_profiles()->Result<(), String>{
     Ok(())
 }
 */
+/// The app's one window belongs to a scene, whose delegate is the HAL's `MakepadSceneDelegate`.
+const SCENE_MANIFEST: &str = "<key>UIApplicationSceneManifest</key>
+                <dict>
+                    <key>UIApplicationSupportsMultipleScenes</key>
+                    <false/>
+                    <key>UISceneConfigurations</key>
+                    <dict>
+                        <key>UIWindowSceneSessionRoleApplication</key>
+                        <array>
+                            <dict>
+                                <key>UISceneConfigurationName</key>
+                                <string>Default Configuration</string>
+                                <key>UISceneDelegateClassName</key>
+                                <string>MakepadSceneDelegate</string>
+                            </dict>
+                        </array>
+                    </dict>
+                </dict>";
+
 impl PlistValues {
     pub(super) fn to_plist_file(&self, os: AppleOs) -> String {
         match os {
@@ -394,6 +413,7 @@ impl PlistValues {
                 <true/>
                 <key>MinimumOSVersion</key>
                 <string>15.0</string>
+                {SCENE_MANIFEST}
                 <key>UIApplicationSupportsIndirectInputEvents</key>
                 <true/>
                 <key>UIDeviceFamily</key>
@@ -472,6 +492,7 @@ impl PlistValues {
             <true/>
             <key>MinimumOSVersion</key>
             <string>15.0</string>
+            {SCENE_MANIFEST}
             <key>UIDeviceFamily</key>
             <array>
             <integer>3</integer>
