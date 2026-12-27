@@ -1524,7 +1524,7 @@ fn command(sid: u32, cmd: OsCmd, taken: u64) {
             }
         }
         OsCmd::AppIcon { w, h, rgba } => set_application_icon(w, h, &rgba),
-        OsCmd::SelectionSet { .. } | OsCmd::ShareText { .. } | OsCmd::ClipboardActions { .. } | OsCmd::ChromelessWhenMax { .. } | OsCmd::MobileUi { .. } | OsCmd::BackUnhandled | OsCmd::SelectionHandles { .. } => {}
+        OsCmd::SelectionSet { .. } | OsCmd::ShareText { .. } | OsCmd::ClipboardActions { .. } | OsCmd::ChromelessWhenMax { .. } | OsCmd::MobileUi { .. } | OsCmd::BackUnhandled { .. } | OsCmd::SelectionHandles { .. } => {}
         OsCmd::ClipRead { req, .. } => {
             let content = super::clipboard::read().pack();
             Shared::global().push(sid, |q| {
