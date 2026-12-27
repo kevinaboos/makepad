@@ -152,6 +152,10 @@ pub struct Modal {
     /// the back navigational gesture (e.g., on Android).
     #[live(true)]
     can_dismiss: bool,
+    /// Whether content with a `Fill` height first shrinks to stay above the soft keyboard,
+    /// and only moves up once it's down to its minimum height.
+    #[live]
+    keyboard_resize: bool,
     /// Where the keyboard was when the modal opened.
     #[rust]
     restore_focus: SavedKeyFocus,
@@ -353,13 +357,13 @@ impl Widget for Modal {
         draw_list.begin_popup_overlay(cx);
         cx.begin_root_turtle_for_pass(self.view.layout);
 
+        let ime_area = cx.ime_area();
+        let keyboard_shift = cx.keyboard_shift;
+        let mut shrinkable_height = 0.0;
         // Even an invisible `draw_bg` costs the GPU a full-window pass every frame,
         // so a closed modal leaves its overlay empty.
         if self.is_open || self.closing {
-            // Our overlay doesn't move with the window body when it pans up to keep a focused
-            // text input above the soft keyboard, so we pan our content up by the same amount.
-            let layout = self.view.layout.with_scroll(dvec2(0.0, cx.keyboard_shift));
-            self.draw_bg.begin(cx, Walk::fill(), layout);
+            self.draw_bg.begin(cx, Walk::fill(), self.view.layout);
             let bg_view = self.view.widget(cx, ids!(bg_view));
             // the fade: a scrim's alpha, or a glass backdrop's opacity
             let fade = self.fade;
@@ -377,8 +381,18 @@ impl Widget for Modal {
             // which is the one we pan along with.
             let ime_scope = std::mem::take(&mut cx.ime_scope);
             let content = self.view.widget(cx, ids!(content));
+            let mut content_walk = content.walk(cx);
+            if let (true, Size::Fill { min, .. }) = (self.keyboard_resize, content_walk.height) {
+                let min_height = content_walk.min_height.and_then(|min| min.eval_height(cx));
+                let min_height = min_height.unwrap_or(0.0).max(min.unwrap_or(0.0));
+                shrinkable_height = (cx.peek_walk_turtle(content_walk).size.y - min_height).max(0.0);
+            }
+            // Our overlay isn't inside the KeyboardView around us, so we move our content up ourselves
+            // to keep a focused text input above the soft keyboard.
+            content_walk.margin.top -= (keyboard_shift - shrinkable_height).max(0.0);
+            content_walk.margin.bottom += keyboard_shift;
             let focus_before = cx.next_key_focus();
-            let _ = content.draw_all(cx, scope);
+            content.draw_walk_all(cx, scope, content_walk);
             // If something in the content took the key focus itself, e.g., a form
             // focusing its first field, we leave it there.
             let focus = cx.next_key_focus();
@@ -394,7 +408,8 @@ impl Widget for Modal {
 
         // We must re-set the blocked scrolling area, as it might've changed after each draw.
         if self.is_open {
-            let content_area = self.view.widget(cx, ids!(content)).area();
+            let content = self.view.widget(cx, ids!(content));
+            let content_area = content.area();
             // Move the key focus along with the area, or the keyboard stops
             // reaching a modal that has merely repainted.
             self.content_area = cx.update_area_refs(self.content_area, content_area);
@@ -405,6 +420,20 @@ impl Widget for Modal {
             cx.block_scrolling_except_within(content_area);
             // A closed modal draws no `draw_bg`, so `open()` usually had no area to lock with.
             self.take_lock(cx);
+            // If our content includes the focused text input, the KeyboardView around us tries to keep all of it
+            // above the soft keyboard. A modal inside our content has already asked for that itself.
+            if cx.ime_area() != ime_area && cx.ime_dialog.is_none() {
+                let bottom_of = |area: Area| {
+                    let rect = area.rect(cx);
+                    rect.pos.y + rect.size.y + keyboard_shift
+                };
+                let mut needed_bottom = 0.0f64;
+                content.children(&mut |_, child| if child.visible() {
+                    needed_bottom = needed_bottom.max(bottom_of(child.area()));
+                });
+                let bottom = bottom_of(content_area);
+                cx.ime_dialog = Some(ImeDialog { bottom, needed_bottom, shrinkable_height });
+            }
         }
         DrawStep::done()
     }

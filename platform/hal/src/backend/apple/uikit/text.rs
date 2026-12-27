@@ -930,7 +930,7 @@ fn define_observer() -> *const Class {
             let Some(win) = owner_view() else { return };
             let (open, height) = keyboard_cover(note, win.view);
             let id = win.id.get();
-            win.push(|q| q.ime_resize(id, height, open));
+            win.push(|q| q.ime_resize(id, height, 0.0, open));
         });
     }
     extern "C" fn physical_keyboard_changed(_: &Object, _: Sel, _: ObjcId) {
