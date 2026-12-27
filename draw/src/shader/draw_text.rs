@@ -1245,6 +1245,10 @@ pub struct DrawText {
     #[live]
     pub text_overflow: TextOverflow,
 
+    /// See [`LayoutOptions::balance_rows`].
+    #[live]
+    pub balance_lines: bool,
+
     /// Whether to lay text out like any other, but without drawing any of its glyphs.
     /// A transparent `color` wouldn't hide emoji, which have their own colors.
     #[rust]
@@ -2135,10 +2139,10 @@ impl DrawText {
         let mut max_width_in_lpxs = self.max_layout_width_for_walk(cx, walk);
 
         // For Fit-width containers with a max bound, resolve the bound so that
-        // ellipsis truncation and max_lines clamping can work. Without this, Fit
-        // layouts are unconstrained and text is laid out at full width on one line.
+        // ellipsis truncation, max_lines clamping and balanced lines can work. Without this,
+        // Fit layouts are unconstrained and text is laid out at full width on one line.
         if max_width_in_lpxs.is_none()
-            && (self.text_overflow == TextOverflow::Ellipsis || self.max_lines > 0)
+            && (self.text_overflow == TextOverflow::Ellipsis || self.max_lines > 0 || self.balance_lines)
         {
             let ellipsis_width_in_lpxs = (self.text_overflow == TextOverflow::Ellipsis).then(|| {
                 self.layout(cx, 0.0, 0.0, None, false, Align::default(), "…")
@@ -2795,6 +2799,7 @@ impl DrawText {
                 trailing_glue_width_in_lpxs: self.trailing_glue_width_in_lpxs,
                 is_start_reserved: self.is_start_reserved,
                 following_room_in_lpxs: self.following_room_in_lpxs,
+                balance_rows: self.balance_lines,
             },
         });
         drop(fonts);

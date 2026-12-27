@@ -383,6 +383,16 @@ impl DrawList2d {
         let will_redraw = cx.will_redraw(self, walk);
         self.begin_maybe(cx, will_redraw)
     }
+
+    /// Begins a draw list that never shows, since it doesn't become part of the one we're in.
+    pub(crate) fn begin_hidden(&mut self, cx: &mut Cx2d) {
+        let mut draw_list_stack = std::mem::take(&mut cx.draw_list_stack);
+        self.begin_always(cx);
+        // Redrawing something in it still redraws what we're in the middle of drawing.
+        cx.draw_lists[self.draw_list.id()].codeflow_parent_id = draw_list_stack.last().copied();
+        draw_list_stack.append(&mut cx.draw_list_stack);
+        cx.draw_list_stack = draw_list_stack;
+    }
 }
 
 impl<'a> CxDraw<'a> {

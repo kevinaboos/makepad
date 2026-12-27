@@ -5,7 +5,7 @@ use {
         makepad_math::{Rect, Vec2Index, Vec2d},
         makepad_platform::{DrawListId, DrawPassId, LiveId},
         makepad_script::ScriptNew,
-        turtle::{AlignEntry, FinishedWalk, Turtle, Walk},
+        turtle::{AlignEntry, FinishedWalk, Layout, Turtle, Walk},
     },
     std::{ops::Deref, ops::DerefMut},
 };
@@ -160,6 +160,41 @@ impl<'a, 'b> Cx2d<'a, 'b> {
         self.overlay_seq = mark.overlay_seq;
         self.cx.cx.nesting_depth = mark.nesting_depth;
     }
+
+    /// Runs `draw` only to find out how something gets laid out, without showing anything that it draws.
+    ///
+    /// It draws into a root turtle of its own that's `size` large, so it doesn't affect anything outside of that.
+    /// What it drew has its areas there, so draw it for real right after.
+    pub fn measure<T>(&mut self, size: Vec2d, draw: impl FnOnce(&mut Self) -> T) -> T {
+        let state = self.global::<MeasureState>();
+        state.num_measurements += 1;
+        // Some widgets only draw once per redraw, so this counts as a redraw of its own.
+        // Its id never comes up as that of a real one, since those count up from 0.
+        let measure_redraw_id = u64::MAX - state.num_measurements;
+        let mut draw_list = state.draw_lists.pop().unwrap_or_else(|| DrawList2d::new(self));
+
+        let mark = self.unwind_mark();
+        let redraw_id = std::mem::replace(&mut self.redraw_id, measure_redraw_id);
+        draw_list.begin_hidden(self);
+        self.overlay_id = Some(draw_list.id());
+        self.begin_unclipped_root_turtle(size, Layout::default());
+        let result = draw(self);
+        self.end_pass_sized_turtle_no_clip();
+        draw_list.end(self);
+        self.redraw_id = redraw_id;
+        self.unwind_to(mark);
+
+        self.global::<MeasureState>().draw_lists.push(draw_list);
+        result
+    }
+}
+
+#[derive(Default)]
+struct MeasureState {
+    num_measurements: u64,
+    /// The draw lists that [`Cx2d::measure`] isn't using right now.
+    /// It needs more than one if what it draws measures something, too.
+    draw_lists: Vec<DrawList2d>,
 }
 
 impl<'a, 'b> Deref for Cx2d<'a, 'b> {

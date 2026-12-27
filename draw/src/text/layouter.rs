@@ -40,6 +40,9 @@ const PTS_PER_INCH: f32 = 72.0;
 /// so the true footprint can exceed this only briefly and only by the visible set.
 pub const LAYOUT_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
 
+/// How many rows a text can have for us to balance them. The more there are, the longer it takes, and the less it changes.
+pub const MAX_BALANCED_ROWS: usize = 40;
+
 /// A layout cache entry, tracked with its estimated size, the tick and frame generation it
 /// was last used in, and the tick under which it is registered in `Layouter::cache_lru_order`.
 ///
@@ -243,9 +246,69 @@ impl Layouter {
             .loader
             .get_or_load_font_family(params.style.font_family_id)
             .clone();
-        LayoutContext::new(font_family, params.text, params.style, params.options)
-            .layout_multiline()
+        let lay_out = |options| {
+            LayoutContext::new(font_family.clone(), params.text.clone(), params.style, options)
+                .layout_multiline()
+        };
+        let laidout_text = lay_out(params.options);
+        if params.options.balance_rows {
+            balance_rows(laidout_text, params.options, lay_out)
+        } else {
+            laidout_text
+        }
     }
+}
+
+/// Makes a wrapped text as narrow as it gets without adding any rows, so that they're all about as long.
+fn balance_rows(
+    mut laidout_text: LaidoutText,
+    options: LayoutOptions,
+    lay_out: impl Fn(LayoutOptions) -> LaidoutText,
+) -> LaidoutText {
+    let num_rows = laidout_text.rows.len();
+    let Some(max_width_in_lpxs) = options.max_width_in_lpxs.filter(|_| options.wrap) else {
+        return laidout_text;
+    };
+    if laidout_text.is_truncated || !(2..=MAX_BALANCED_ROWS).contains(&num_rows) {
+        return laidout_text;
+    }
+    // The rows can't all get shorter than their average, give or take the white space that hangs at their ends.
+    let total_width: f32 = laidout_text.rows.iter().map(|row| row.width_without_hanging_in_lpxs()).sum();
+    let min_width = 0.9 * total_width as f64 / num_rows as f64;
+    let balanced_width = find_narrowest_width(min_width, max_width_in_lpxs as f64, |width| {
+        let narrower = lay_out(LayoutOptions {
+            max_width_in_lpxs: Some(width as f32),
+            ..options
+        });
+        let fits = narrower.rows.len() <= num_rows
+            && !narrower.is_truncated
+            && narrower.size_in_lpxs.width <= width as f32;
+        if fits {
+            laidout_text = narrower;
+        }
+        fits
+    });
+    // The rows still line up with the edges of the width we got.
+    let shift = options.align * (max_width_in_lpxs - balanced_width as f32);
+    for row in &mut laidout_text.rows {
+        row.origin_in_lpxs.x += shift;
+    }
+    laidout_text
+}
+
+/// Finds the narrowest width that something still fits in, to within a pixel,
+/// when it fits in `max_width`, but not in anything narrower than `min_width`.
+pub fn find_narrowest_width(min_width: f64, max_width: f64, mut fits_in: impl FnMut(f64) -> bool) -> f64 {
+    let (mut too_narrow_width, mut narrowest_width) = (min_width, max_width);
+    while narrowest_width - too_narrow_width > 1.0 {
+        let width = (too_narrow_width + narrowest_width) / 2.0;
+        if fits_in(width) {
+            narrowest_width = width;
+        } else {
+            too_narrow_width = width;
+        }
+    }
+    narrowest_width
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1367,6 +1430,10 @@ pub struct LayoutOptions {
     ///
     /// When the last row `max_rows` allows doesn't have that room, it ends with the ellipsis.
     pub following_room_in_lpxs: f32,
+    /// Whether to make all rows of wrapped text about as long, instead of filling all but the last.
+    ///
+    /// The text gets as narrow as it can without taking up any more rows, like with CSS `text-wrap: balance`.
+    pub balance_rows: bool,
 }
 
 impl Default for LayoutOptions {
@@ -1386,6 +1453,7 @@ impl Default for LayoutOptions {
             trailing_glue_width_in_lpxs: 0.0,
             is_start_reserved: false,
             following_room_in_lpxs: 0.0,
+            balance_rows: false,
         }
     }
 }
@@ -1423,6 +1491,7 @@ impl PartialEq for LayoutOptions {
                 == other.trailing_glue_width_in_lpxs.to_bits()
             && self.is_start_reserved == other.is_start_reserved
             && self.following_room_in_lpxs.to_bits() == other.following_room_in_lpxs.to_bits()
+            && self.balance_rows == other.balance_rows
     }
 }
 

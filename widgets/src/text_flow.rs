@@ -982,6 +982,15 @@ pub struct TextFlow {
     /// and relative to our area once we've ended.
     #[rust]
     last_line_free_space: Option<Rect>,
+    /// How far along their lines all of our runs and inline widgets end, added up.
+    #[rust]
+    sum_of_ends: f64,
+    /// How wide all of our inline widgets are, added up, except for those that are runs, like a link.
+    #[rust]
+    sum_of_widget_widths: f64,
+    /// Whether any of our runs and inline widgets is too wide for its line.
+    #[rust]
+    is_overflowing: bool,
 
     #[rust]
     pub areas_tracker: RectAreasTracker,
@@ -1294,8 +1303,14 @@ impl TextFlow {
     /// Counts a drawn inline widget as content on its line. If it drew nothing, the block
     /// start (and pending margin) that `begin_inline_content` used up are put back.
     pub(crate) fn end_inline_widget(&mut self, cx: &Cx2d, block_start_state: (bool, f64)) {
-        if cx.turtle().pos() != self.inline_content_start_pos {
+        let (start, end) = (self.inline_content_start_pos, cx.turtle().pos());
+        if end != start {
             self.track_last_line_end(cx);
+            if !self.was_text_drawn_in_inline_content {
+                let is_on_new_row = (end.y - start.y).abs() > 0.5;
+                let start_x = if is_on_new_row { cx.turtle().inner_rect().pos.x } else { start.x };
+                self.sum_of_widget_widths += end.x - start_x;
+            }
         }
         if !self.collapse_block_margins {
             return;
@@ -1846,6 +1861,9 @@ impl TextFlow {
         self.last_row_y = f64::NAN;
         self.last_run_end = None;
         self.last_line_free_space = None;
+        self.sum_of_ends = 0.0;
+        self.sum_of_widget_widths = 0.0;
+        self.is_overflowing = false;
         self.is_holding_inline_content = false;
         self.is_wrap_off_for_inline_content = false;
         self.overrun_start_x = None;
@@ -2289,11 +2307,28 @@ impl TextFlow {
         self.last_line_free_space
     }
 
+    /// Returns a number that changes when what's in our lines moves, e.g., after a widget in them got wider.
+    pub(crate) fn sum_of_ends(&self) -> f64 {
+        self.sum_of_ends
+    }
+
+    /// Returns how wide our inline widgets were when we last drew them, added up.
+    pub(crate) fn sum_of_widget_widths(&self) -> f64 {
+        self.sum_of_widget_widths
+    }
+
+    /// Whether anything in our lines was too wide for them when we last drew it, e.g., in a narrow table cell.
+    pub(crate) fn is_overflowing(&self) -> bool {
+        self.is_overflowing
+    }
+
     /// Notes that our content so far ends where the turtle is.
     fn track_last_line_end(&mut self, cx: &Cx2d) {
         let turtle = cx.turtle();
         let pos = turtle.pos();
         let inner = turtle.inner_rect();
+        self.sum_of_ends += pos.x - inner.pos.x;
+        self.is_overflowing |= turtle.inner_used_width() > inner.size.x + 0.5;
         self.last_line_free_space = Some(Rect {
             pos,
             size: dvec2(inner.pos.x + inner.size.x - pos.x, turtle.row_height()),
@@ -3370,7 +3405,7 @@ impl TextFlow {
                 // like white space instead of wrapping, and only the box itself moves on.
                 cx.turtle_mut().set_flow_wrap(false);
                 if !self.first_thing_on_a_line && !inline_box.joins.start {
-                    let rect = TextFlow::walk_margin(cx, inline_box.margin.left);
+                    let rect = TextFlow::walk_hanging_margin(cx, inline_box.margin.left, self.is_shrinking_to_content);
                     areas_tracker.track_rect(cx, rect);
                 }
 
@@ -3655,7 +3690,7 @@ impl TextFlow {
                 // turtle. Grow used_height so the next row starts below the
                 // padded area instead of overlapping it.
                 cx.turtle_mut().allocate_height(code_pad_h);
-                let rect = TextFlow::walk_margin(cx, inline_box.get_end_margin());
+                let rect = TextFlow::walk_hanging_margin(cx, inline_box.get_end_margin(), self.is_shrinking_to_content);
                 areas_tracker.track_rect(cx, rect);
                 cx.turtle_mut().set_flow_wrap(wrap_enabled);
                 result
@@ -3854,6 +3889,18 @@ impl TextFlow {
             height: Size::Fixed(0.0),
             ..Default::default()
         })
+    }
+
+    /// Walks the margin beside an inline box, which hangs like white space at the end of a row,
+    /// so it doesn't count toward the width that we shrink to.
+    fn walk_hanging_margin(cx: &mut Cx2d, margin: f64, is_shrinking_to_content: bool) -> Rect {
+        let used_width = cx.turtle().used_width();
+        let rect = TextFlow::walk_margin(cx, margin);
+        if is_shrinking_to_content {
+            let used_height = cx.turtle().used_height();
+            cx.turtle_mut().set_used(used_width, used_height);
+        }
+        rect
     }
 
     pub fn draw_link(

@@ -249,6 +249,11 @@ pub struct Label {
     /// Controls how text overflow is handled when text exceeds the container.
     #[live]
     pub text_overflow: TextOverflow,
+    /// Whether to make all lines of wrapped text about as long, instead of filling all but the last.
+    ///
+    /// The text gets as narrow as it can without taking up any more lines.
+    #[live]
+    pub balance_lines: bool,
 
     #[rust]
     area: Area,
@@ -322,6 +327,7 @@ impl Widget for Label {
         });
         self.draw_text.max_lines = self.max_lines;
         self.draw_text.text_overflow = self.text_overflow;
+        self.draw_text.balance_lines = self.balance_lines;
         self.draw_text
             .draw_walk(cx, walk, self.align, self.text.as_ref());
         cx.end_turtle_with_area(&mut self.area);

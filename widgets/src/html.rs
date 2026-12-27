@@ -14,6 +14,7 @@ use crate::{
     animator::{Animate, Animator, AnimatorAction, AnimatorImpl, Play},
     fold_button::{FoldButton, FoldButtonAction},
     makepad_derive_widget::*,
+    makepad_draw::text::layouter::{find_narrowest_width, MAX_BALANCED_ROWS},
     makepad_draw::turtle::{Baseline, RowAlign},
     makepad_draw::*,
     makepad_html::*,
@@ -219,6 +220,16 @@ pub struct Html {
     #[rust]
     pub doc: Rc<HtmlDoc>,
 
+    /// Whether to make all lines of wrapped text about as long, instead of filling all but the last.
+    ///
+    /// We get as narrow as we can without getting any taller or cutting anything off,
+    /// which needs a `Fit` width with a maximum.
+    #[live]
+    pub balance_lines: bool,
+    /// The width that balances our lines, until something in them changes.
+    #[rust]
+    balanced_width: Option<BalancedWidth>,
+
     /// Markers used for unordered lists, indexed by the list's nesting level.
     /// The marker can be an arbitrary string, such as a bullet point or a custom icon.
     #[live]
@@ -330,7 +341,7 @@ impl ScriptHook for Html {
             self.summary_area_cache.clear();
         }
         // An apply can also change our templates, which decide what draws text.
-        self.clear_following_text_caches();
+        self.clear_layout_caches();
         if errors.as_ref().unwrap().len() > 0 {
             log!("HTML parser returned errors {:?}", errors)
         }
@@ -338,9 +349,68 @@ impl ScriptHook for Html {
 }
 
 impl Html {
-    fn clear_following_text_caches(&self) {
+    /// Forgets everything we found out about how our document gets laid out.
+    fn clear_layout_caches(&mut self) {
         self.text_after_run_cache.borrow_mut().clear();
         self.following_room_cache.borrow_mut().clear();
+        self.balanced_width = None;
+    }
+
+    /// Returns the narrowest maximum width that doesn't make us any taller than `max_width` does.
+    ///
+    /// That makes our lines about as long as each other.
+    fn get_balanced_width(&mut self, cx: &mut Cx2d, max_width: f64) -> f64 {
+        if let Some(balanced_width) = self.balanced_width.as_ref().filter(|balanced| balanced.max_width == max_width) {
+            return balanced_width.width;
+        }
+        let line = self.text_flow.line_probe(cx);
+        let font_scale = self.text_flow.draw_text.font_scale;
+        let line_height = (line.size_in_lpxs.height * font_scale) as f64;
+        let line_spacing = (line.rows[0].line_spacing_in_lpxs(&line.rows[0]) * font_scale) as f64;
+        let width = match self.measure_height(cx, max_width) {
+            // Without anything in our lines, like when we're only a separator, every width would do.
+            Some(height)
+                if self.text_flow.sum_of_ends() > 0.0
+                    && height > 1.5 * line_spacing
+                    && height < (MAX_BALANCED_ROWS as f64 + 0.5) * line_spacing =>
+            {
+                // Inline code and widgets can make a line a bit taller than others.
+                let max_height = height + 0.5 * line_height;
+                // A widget can get narrower along with our lines, like a pill that cuts off its title to fit in one.
+                let min_sum_of_widget_widths = self.text_flow.sum_of_widget_widths() - 0.01;
+                find_narrowest_width(0.0, max_width, |width| {
+                    self.measure_height(cx, width).is_some_and(|height| height < max_height)
+                        && self.text_flow.sum_of_widget_widths() >= min_sum_of_widget_widths
+                })
+            }
+            _ => max_width,
+        };
+        self.balanced_width = Some(BalancedWidth { max_width, width, sum_of_ends: None });
+        width
+    }
+
+    /// Returns how tall we get with a `Fit` width of up to `max_width`, or `None` if something in us doesn't fit in that.
+    fn measure_height(&mut self, cx: &mut Cx2d, max_width: f64) -> Option<f64> {
+        let walk = Walk::new(Size::Fit { min: None, max: Some(FitBound::Abs(max_width)) }, Size::fit());
+        self.balance_lines = false;
+        let height = cx.measure(dvec2(max_width, f64::NAN), |cx| {
+            let _ = self.draw_walk(cx, &mut Scope::empty(), walk);
+            self.text_flow.area().rect(cx).size.y
+        });
+        self.balance_lines = true;
+        let fits = !self.text_flow.is_overflowing() && !self.text_flow.is_content_truncated();
+        fits.then_some(height)
+    }
+
+    /// Balances our lines again in the next redraw if a widget in them changed its size, like a link that got its name.
+    fn check_balanced_width(&mut self, cx: &mut Cx2d) {
+        let Some(balanced_width) = &mut self.balanced_width else { return };
+        let sum_of_ends = self.text_flow.sum_of_ends();
+        let last_sum_of_ends = balanced_width.sum_of_ends.replace(sum_of_ends);
+        if last_sum_of_ends.is_some_and(|last_sum_of_ends| (last_sum_of_ends - sum_of_ends).abs() > 0.01) {
+            self.balanced_width = None;
+            cx.redraw_area_in_draw(self.text_flow.area());
+        }
     }
 
     /// Moves from inside a collapsed `<details>` to where its body ends: its
@@ -917,7 +987,18 @@ impl Widget for Html {
         }
     }
 
-    fn draw_walk(&mut self, cx: &mut Cx2d, _scope: &mut Scope, walk: Walk) -> DrawStep {
+    fn draw_walk(&mut self, cx: &mut Cx2d, _scope: &mut Scope, mut walk: Walk) -> DrawStep {
+        // Our styles only change between draws, so checking them once here covers every run.
+        let text_after_run_styles = Some(TextAfterRunStyles::new(&self.text_flow));
+        if self.text_after_run_styles != text_after_run_styles {
+            self.text_after_run_styles = text_after_run_styles;
+            self.clear_layout_caches();
+        }
+        let max_width = if self.balance_lines { cx.walk_max_width(walk) } else { None };
+        if let (Size::Fit { min, .. }, Some(max_width)) = (walk.width, max_width) {
+            let width = self.get_balanced_width(cx, max_width);
+            walk.width = Size::Fit { min, max: Some(FitBound::Abs(width + walk.margin.width())) };
+        }
         self.text_flow.begin(cx, walk);
         // The walker borrows the document for the whole draw and the handlers
         // below need `&mut self`, so we hold our own reference to the document.
@@ -931,12 +1012,6 @@ impl Widget for Html {
         self.open_elements.clear();
         self.open_summaries.clear();
         self.table_columns_cache.clear();
-        // Our styles only change between draws, so checking them once here covers every run.
-        let text_after_run_styles = Some(TextAfterRunStyles::new(&self.text_flow));
-        if self.text_after_run_styles != text_after_run_styles {
-            self.text_after_run_styles = text_after_run_styles;
-            self.clear_following_text_caches();
-        }
         let has_ellipsis_at_max_lines = self.text_flow.has_ellipsis_at_max_lines();
         if has_ellipsis_at_max_lines {
             let finder = FollowingRoomFinder::new(&doc, &self.text_after_run_cache, &self.following_room_cache);
@@ -1199,6 +1274,9 @@ impl Widget for Html {
         }
         self.details_stack.clear();
         self.text_flow.end(cx);
+        if self.balance_lines {
+            self.check_balanced_width(cx);
+        }
         DrawStep::done()
     }
 
@@ -1225,7 +1303,7 @@ impl Widget for Html {
             self.text_flow.clear_items();
             self.seen_details.clear();
             self.summary_area_cache.clear();
-            self.clear_following_text_caches();
+            self.clear_layout_caches();
         }
         if errors.as_ref().unwrap().len() > 0 {
             log!("HTML parser returned errors {:?}", errors)
@@ -1658,6 +1736,15 @@ impl HtmlLinkRef {
             None
         }
     }
+}
+
+/// The narrowest maximum width that balances an [`Html`]'s lines.
+struct BalancedWidth {
+    /// The maximum width we found it for.
+    max_width: f64,
+    width: f64,
+    /// See [`TextFlow::sum_of_ends`], as of the last time we drew `width` wide.
+    sum_of_ends: Option<f64>,
 }
 
 /// The state of a single `<details>` element as tracked during a draw walk.
