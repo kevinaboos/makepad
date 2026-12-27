@@ -96,7 +96,7 @@ pub fn generate_auto_version_code() -> u32 {
 
 /// Convert unix epoch seconds (UTC) to `(year, month, day, hour)` using the
 /// civil-from-days algorithm by Howard Hinnant (public domain).
-fn unix_to_utc_ymdh(secs: u64) -> (u32, u32, u32, u32) {
+pub fn unix_to_utc_ymdh(secs: u64) -> (u32, u32, u32, u32) {
     let days_since_epoch = (secs / 86_400) as i64;
     let secs_of_day = secs % 86_400;
     let hour = (secs_of_day / 3_600) as u32;
