@@ -852,8 +852,15 @@ pub struct TextFlow {
     /// Controls how text overflow is handled when text exceeds the container.
     #[live]
     pub text_overflow: TextOverflow,
+    /// A `Fit` width with a maximum wraps text there, and then shrinks to the widest line, like a label's.
     #[walk]
-    walk: Walk,
+    pub walk: Walk,
+    /// Whether we shrink to our content once it's drawn, since we lay it out in our maximum width first.
+    #[rust]
+    is_shrinking_to_content: bool,
+    /// The boxes that fill our width, like a quote's, and their widths before we shrink.
+    #[rust]
+    filling_boxes: Vec<(Area, f64)>,
 
     #[rust]
     area_stack: SmallVec<[Area; 4]>,
@@ -987,7 +994,7 @@ pub struct TextFlow {
     #[live]
     quote_walk: Walk,
     #[live]
-    code_layout: Layout,
+    pub code_layout: Layout,
     #[live]
     code_walk: Walk,
     #[live]
@@ -1822,7 +1829,13 @@ impl Widget for TextFlow {
 
 impl TextFlow {
     pub fn begin(&mut self, cx: &mut Cx2d, walk: Walk) {
+        let max_fit_width = if walk.width.is_fit() { cx.walk_max_width(walk) } else { None };
         cx.begin_turtle(walk, self.layout);
+        self.is_shrinking_to_content = max_fit_width.is_some();
+        self.filling_boxes.clear();
+        if let Some(max_fit_width) = max_fit_width {
+            cx.turtle_mut().set_width(max_fit_width);
+        }
         self.draw_state.set(DrawState::Drawing);
         self.draw_block.append_to_draw_call(cx);
         self.draw_text.begin_deferred_slug_flush();
@@ -2218,7 +2231,16 @@ impl TextFlow {
         // Draw selection highlight before finishing the turtle
         self.draw_selection_rects(cx);
 
-        cx.end_turtle_with_area(&mut self.area);
+        let width = cx.turtle().width();
+        // A lone separator takes up no width of its own, so it keeps all of ours.
+        let is_shrinking = self.is_shrinking_to_content && cx.turtle().inner_used_width() > 0.0;
+        if is_shrinking {
+            cx.turtle_mut().set_width(f64::NAN);
+        }
+        let rect = cx.end_turtle_with_area(&mut self.area);
+        if is_shrinking {
+            self.shrink_filling_boxes(cx, width - rect.size.x);
+        }
         self.items.as_mut().unwrap().retain_visible();
         let origin = self.area.rect(cx).pos;
         if let Some(free_space) = &mut self.last_line_free_space {
@@ -2231,6 +2253,33 @@ impl TextFlow {
             self.actual_chars = self.draw_text.char_index;
             self.draw_text.set_total_chars(cx, self.animated_chars);
             self.next_frame = cx.new_next_frame();
+        }
+    }
+
+    /// Makes a block that's about to end only as wide as its content, so that we know how much width it needs.
+    ///
+    /// If it has a box, that gets as wide as we are in the end.
+    fn shrink_block_to_content(&mut self, cx: &mut Cx2d, walk: Walk, box_area: Option<Area>) {
+        if !self.is_shrinking_to_content || !walk.width.is_fill() {
+            return;
+        }
+        if let Some(area) = box_area {
+            self.filling_boxes.push((area, cx.turtle().width()));
+        } else {
+            // Without a box, there'd just be an odd gap after its longest line.
+            cx.turtle_mut().set_padding_right(0.0);
+        }
+        cx.turtle_mut().set_width(f64::NAN);
+    }
+
+    /// Shrinks everything that fills our width by as much as we shrunk.
+    fn shrink_filling_boxes(&mut self, cx: &mut Cx, excess_width: f64) {
+        for (area, width) in self.filling_boxes.drain(..) {
+            let rect = area.rect(cx);
+            area.set_rect(cx, &Rect { size: dvec2(width - excess_width, rect.size.y), ..rect });
+        }
+        if let Some(free_space) = &mut self.last_line_free_space {
+            free_space.size.x = (free_space.size.x - excess_width).max(0.0);
         }
     }
 
@@ -2468,6 +2517,7 @@ impl TextFlow {
         // The block ends its last line itself, so the line breaks it ends with don't start an empty one.
         self.pending_code_line_breaks = 0;
         self.draw_block.draw_vars.area = area;
+        self.shrink_block_to_content(cx, self.code_walk, Some(area));
         self.draw_block.end(cx);
         self.end_block_box(cx, self.code_walk);
         self.last_line_free_space = None;
@@ -2619,6 +2669,7 @@ impl TextFlow {
         if self.skip_end_of_skipped_block() {
             return;
         }
+        self.shrink_block_to_content(cx, self.list_item_walk, None);
         cx.end_turtle();
         self.mark_as_line_start();
         if self.collapse_block_margins {
@@ -2712,7 +2763,15 @@ impl TextFlow {
         }
         self.draw_block.block_type = FlowBlockType::Sep;
         let walk = self.begin_block_box(cx, self.sep_walk);
-        self.draw_block.draw_walk(cx, walk);
+        if self.is_shrinking_to_content && walk.width.is_fill() {
+            // It gets as wide as we are in the end, so it takes up no width of its own.
+            let width = cx.turtle().inner_width() - walk.margin.width();
+            let rect = cx.walk_turtle(Walk { width: Size::Fixed(0.0), ..walk });
+            self.draw_block.draw_abs(cx, Rect { size: dvec2(width, rect.size.y), ..rect });
+            self.filling_boxes.push((self.draw_block.draw_vars.area, width));
+        } else {
+            self.draw_block.draw_walk(cx, walk);
+        }
         self.end_block_box(cx, self.sep_walk);
         self.last_line_free_space = None;
     }
@@ -2739,6 +2798,7 @@ impl TextFlow {
             return;
         };
         self.draw_block.draw_vars.area = area;
+        self.shrink_block_to_content(cx, self.quote_walk, Some(area));
         self.draw_block.end(cx);
         self.end_block_box(cx, self.quote_walk);
         self.last_line_free_space = None;
@@ -3518,6 +3578,7 @@ impl TextFlow {
                     db.code_color = db.mark_color;
                 }
                 let mut row_index = 0;
+                let is_shrinking_to_content = self.is_shrinking_to_content;
                 let result = dt.draw_laidout_resumable_with_background(cx, text, laidout_text, |cx, text_rect, _| {
                     // Each row has the box's padding on both sides, but where another part of the box joins it.
                     let is_first_row = row_index == 0;
@@ -3542,6 +3603,11 @@ impl TextFlow {
                     db.block_type = inline_box.get_block_type();
                     db.joined_sides = vec2(joins_start as u8 as f32, joins_end as u8 as f32);
                     db.draw_abs(cx, rect);
+                    if is_shrinking_to_content {
+                        // Each row's box ends past its text, so that takes up width too.
+                        let pos_x = cx.turtle().pos().x;
+                        cx.turtle_mut().allocate_width(rect.pos.x + rect.size.x - pos_x);
+                    }
                     if joins_end {
                         let mut areas = joined_box_end.map_or_else(SmallVec::new, |joined_box_end| joined_box_end.areas);
                         areas.push(db.draw_vars.area);
