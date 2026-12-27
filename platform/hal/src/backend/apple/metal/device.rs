@@ -448,7 +448,9 @@ impl Device {
             seq: 0,
             peak_in_flight: 0,
             mailbox,
-            compiles: Compiles::new(alloc_tx.clone(), std::thread::available_parallelism().map_or(4, |n| n.get())),
+            // One per two cores: with one per core, a big app's cold first frame came 0.6 s later on an M1 Pro,
+            // since the compiles it waits for share the cores with the rest. The last one is done as early either way.
+            compiles: Compiles::new(alloc_tx.clone(), std::thread::available_parallelism().map_or(2, |n| n.get().div_ceil(2))),
             precompiled: crate::bundle_resource_dir().map(|dir| format!("{dir}/makepad_metal_shaders")).filter(|dir| std::path::Path::new(dir).is_dir()),
             alloc_tx: Some(alloc_tx),
             alloc_thread: Some(alloc_thread),
