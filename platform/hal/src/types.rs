@@ -273,6 +273,8 @@ pub mod open_flags {
     /// Linux): [`crate::hal_launch`] tells such a launch, and macOS keeps the Dock icon away until
     /// the app's first window.
     pub const BACKGROUND_LAUNCH: u32 = 64;
+    /// Render on the GPU the system lists first, not on the discrete one (D3D11, Vulkan).
+    pub const SYSTEM_GPU: u32 = 128;
 }
 
 /// `HalInfo::flags` bits.
