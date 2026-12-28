@@ -11,7 +11,7 @@ use {
             BackGestureEdge, BackGestureState, SelectionHandleKind, SelectionHandlePhase,
             TouchPoint, TouchState, VideoSource,
         },
-        ime::{AutoCapitalize, AutoCorrect, InputMode, ReturnKeyType, TextInputConfig},
+        ime::{AutoCapitalize, AutoCorrect, InputMode, ReturnKeyType, TextInputConfig, TextInputContentType},
         makepad_live_id::*,
         makepad_math::*,
         makepad_network::HttpRequest,
@@ -2525,6 +2525,8 @@ pub unsafe fn to_java_configure_keyboard(config: &TextInputConfig) {
     let env = attach_jni_env();
 
     let input_mode = match config.soft_keyboard.input_mode {
+        // A password whose text is shown is still a password, so the keyboard shouldn't suggest or learn any of it.
+        InputMode::Text if matches!(config.content_type, TextInputContentType::Password | TextInputContentType::NewPassword) => 9,
         InputMode::Text => 0,
         InputMode::Ascii => 1,
         InputMode::Url => 2,

@@ -428,6 +428,7 @@ class MakepadSurface
     static final int INPUT_MODE_DECIMAL = 6;
     static final int INPUT_MODE_SEARCH = 7;
     static final int INPUT_MODE_NONE = 8;
+    static final int INPUT_MODE_PASSWORD = 9;
 
     // Autocapitalize constants (must match Rust Autocapitalize enum)
     static final int AUTOCAP_NONE = 0;
@@ -770,6 +771,10 @@ class MakepadSurface
             case INPUT_MODE_SEARCH:
                 inputType = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_WEB_EDIT_TEXT;
                 break;
+            case INPUT_MODE_PASSWORD:
+                // This is for a password whose text is shown. If it's hidden, `mIsSecure` replaces this below.
+                inputType = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD;
+                break;
             default: // INPUT_MODE_TEXT
                 inputType = InputType.TYPE_CLASS_TEXT;
                 break;
@@ -853,7 +858,7 @@ class MakepadSurface
         }
 
         // Prevent personalized learning for secure/password fields
-        if (mIsSecure) {
+        if (mIsSecure || mInputMode == INPUT_MODE_PASSWORD) {
             imeOptions |= EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING;
         }
 
