@@ -3112,6 +3112,8 @@ pub struct Turtle {
     height: f64,
     used_width: f64,
     used_height: f64,
+    /// Where the current row's content ends, from this turtle's left edge.
+    row_content_end: f64,
     prev_row_metrics: Metrics,
     current_row_metrics: Metrics,
     wrap_spacing: f64,
@@ -3271,6 +3273,13 @@ impl Turtle {
     /// If the unused inner width on the current row is unknown, then NaN is returned.
     pub fn unused_inner_width_for_current_row(&self) -> f64 {
         self.inner_width() - self.inner_used_width_current_row().min(self.inner_width())
+    }
+
+    /// Returns the unused width of this turtle's inner rectangle for a finished row.
+    ///
+    /// If the inner width is unknown, then zero is returned.
+    fn unused_inner_width_for_row(&self, row: FinishedRow) -> f64 {
+        (self.inner_width() - (row.content_end - self.padding().left).max(0.0)).max(0.0)
     }
 
     /// Returns the unused height of this turtle's inner rectangle.
@@ -3639,6 +3648,16 @@ impl Turtle {
     ///
     /// This will increase this turtle's used width if necessary.
     pub fn allocate_width(&mut self, additional: f64) {
+        self.allocate_hanging_width(additional);
+        self.row_content_end = self
+            .row_content_end
+            .max(self.pos().x + additional - self.origin().x);
+    }
+
+    /// Like [`Self::allocate_width`], but for something invisible, like the white space at the end of a text.
+    ///
+    /// Nothing gets drawn over it, but a row that ends with it is aligned as if it weren't there.
+    pub fn allocate_hanging_width(&mut self, additional: f64) {
         self.used_width = self
             .used_width
             .max(self.pos().x + additional - self.origin().x);
@@ -3829,6 +3848,16 @@ impl DeferredWalk {
             Self::Resolved(walk) => walk,
         }
     }
+}
+
+/// Represents a finished row.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FinishedRow {
+    /// The end of the finished walks of this row, which start where those of the previous row end.
+    walks_end: usize,
+
+    /// Where the content of this row ends, from its turtle's left edge.
+    content_end: f64,
 }
 
 /// Represents a finished walk.
@@ -4660,6 +4689,7 @@ impl<'a, 'b> Cx2d<'a, 'b> {
             height: size.y,
             used_width: layout.padding.left,
             used_height: layout.padding.top,
+            row_content_end: 0.0,
             prev_row_metrics: Metrics::default(),
             current_row_metrics: Metrics::default(),
             guard: Area::Empty,
@@ -4766,6 +4796,7 @@ impl<'a, 'b> Cx2d<'a, 'b> {
             height: size.y,
             used_width: layout.padding.left,
             used_height: layout.padding.top,
+            row_content_end: 0.0,
             prev_row_metrics: Metrics::default(),
             current_row_metrics: Metrics::default(),
             guard,
@@ -4910,7 +4941,8 @@ impl<'a, 'b> Cx2d<'a, 'b> {
                 debug_assert!(!has_deferred);
                 let mut row_start = turtle_walks_start;
                 for row_index in turtle_rows_start..self.finished_rows.len() {
-                    let row_end = self.finished_rows[row_index];
+                    let row = self.finished_rows[row_index];
+                    let row_end = row.walks_end;
                     let group = (distribute != Distribute::Start)
                         .then(|| {
                             DistributionGroup::for_walks(
@@ -4927,12 +4959,7 @@ impl<'a, 'b> Cx2d<'a, 'b> {
                                 .iter()
                                 .any(|walk| walk.in_flow));
                     let start_dx = if use_start {
-                        row_align_x_shift(
-                            align.x,
-                            inner_width,
-                            spacing,
-                            &self.finished_walks[row_start..row_end],
-                        )
+                        align.x * self.turtle().unused_inner_width_for_row(row)
                     } else {
                         0.0
                     };
@@ -5210,6 +5237,25 @@ impl<'a, 'b> Cx2d<'a, 'b> {
     pub fn remove_clip_rect_at(&mut self, index: usize) {
         debug_assert!(matches!(self.align_list[index], AlignEntry::BeginClip(..)));
         self.align_list[index] = AlignEntry::Unset;
+    }
+
+    /// Pops a clip rect from [`Self::push_clip_rect_tracked`], and hides what we drew in it past `x` on the current row.
+    ///
+    /// The row then ends there, so it's aligned as if the hidden part weren't there.
+    pub fn cut_row_at(&mut self, index: usize, x: f64) {
+        self.update_clip_rect_at(index, Rect {
+            pos: dvec2(-1e7, -1e7),
+            size: dvec2(x + 1e7, 2e7),
+        });
+        self.pop_clip_rect();
+        // The clip rect has to move along with what it hides, but it was still part of the walk before that.
+        let walks_start = self.turtle().finished_walks_start;
+        let mut walks = self.finished_walks[walks_start..].iter_mut();
+        if let Some(walk) = walks.find(|walk| walk.align_list_start > index) {
+            walk.align_list_start = index;
+        }
+        let turtle = self.turtle_mut();
+        turtle.row_content_end = turtle.row_content_end.min(x - turtle.origin.x);
     }
 
     // Returns the end of the align list of the finished walk with the given index.
@@ -5779,7 +5825,8 @@ impl<'a, 'b> Cx2d<'a, 'b> {
 
         self.turtle_mut().prev_row_metrics = self.turtle().current_row_metrics;
         self.turtle_mut().current_row_metrics = Metrics::default();
-        self.finished_rows.push(self.finished_walks.len());
+        let content_end = std::mem::take(&mut self.turtle_mut().row_content_end);
+        self.finished_rows.push(FinishedRow { walks_end: self.finished_walks.len(), content_end });
         row_bottom_forgiveness
     }
 
@@ -5878,7 +5925,7 @@ impl<'a, 'b> Cx2d<'a, 'b> {
         } else {
             // Safe: finished_rows.len() > finished_rows_start, so at least one
             // entry exists for this turtle and it's at the end of the vec.
-            *self.finished_rows.last().unwrap()
+            self.finished_rows.last().unwrap().walks_end
         }
     }
 

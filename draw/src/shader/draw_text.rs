@@ -1583,7 +1583,7 @@ fn slug_maybe_prewarm_helper(cx: &mut Cx2d) -> bool {
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 impl DrawText {
-    fn slug_run_is_ready(&mut self, cx: &mut Cx2d, text: &LaidoutText) -> bool {
+    fn slug_run_is_ready(&mut self, cx: &mut Cx2d, rows: &[LaidoutRow]) -> bool {
         let dpi_factor = cx.current_dpi_factor() as f32;
         let redraw_id = cx.cx.redraw_id;
         let mut has_slug_candidates = false;
@@ -1599,7 +1599,7 @@ impl DrawText {
             self.slug_promotion.saw_unready_this_redraw = false;
         }
 
-        for row in &text.rows {
+        for row in rows {
             for glyph in &row.glyphs {
                 let font_size_in_dpxs = glyph.font_size_in_lpxs * dpi_factor;
                 if glyph
@@ -1959,7 +1959,7 @@ impl DrawText {
 
     pub fn draw_abs(&mut self, cx: &mut Cx2d, pos: Vec2d, text: &str) {
         let text = self.layout(cx, 0.0, 0.0, None, false, Align::default(), text);
-        self.draw_text(cx, Point::new(pos.x as f32, pos.y as f32), &text);
+        self.draw_rows(cx, Point::new(pos.x as f32, pos.y as f32), &text.rows);
     }
 
     pub fn begin_many_instances(&mut self, cx: &mut Cx2d) {
@@ -2252,10 +2252,10 @@ impl DrawText {
         }
 
         let origin_in_lpxs = Point::new(turtle_rect.pos.x as f32, turtle_rect.pos.y as f32);
-        self.draw_text(
+        self.draw_rows(
             cx,
             Point::new(origin_in_lpxs.x, origin_in_lpxs.y + ink_shift_in_lpxs),
-            laidout_text,
+            &laidout_text.rows,
         );
 
         rect(
@@ -2392,7 +2392,7 @@ impl DrawText {
         // Per-row batching gives each visual row its own AlignEntry so that
         // finish_row alignment shifts apply independently per row. This
         // requires a fresh draw (no `many_instances` reuse buffer).
-        let per_row = !self.draws_wrapped_run_as_single_walk() && text.rows.len() > 1;
+        let per_row = !self.draws_wrapped_run_as_single_walk(cx) && text.rows.len() > 1;
 
 
         if per_row {
@@ -2451,27 +2451,24 @@ impl DrawText {
                 }
 
                 // Draw this row's glyphs as a separate aligned-instance batch.
+                #[cfg(not(any(target_os = "linux", target_os = "windows")))]
                 if let Some(mut instances) = cx.begin_many_aligned_instances(&self.draw_vars) {
-                    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
                     self.draw_row(cx, row_origin, row, &mut instances.instances);
-                    #[cfg(any(target_os = "linux", target_os = "windows"))]
-                    let _ = (row_origin, row, &mut instances.instances);
                     self.finish_many_instances(cx, instances);
+                }
+                #[cfg(any(target_os = "linux", target_os = "windows"))]
+                {
+                    let text_origin = row_origin - Size::from(row.origin_in_lpxs) * self.font_scale;
+                    self.draw_rows(cx, text_origin, std::slice::from_ref(row));
                 }
 
                 // Update turtle allocation for this row.
                 if row_idx == 0 {
-                    let turtle = cx.turtle_mut();
-                    turtle.move_to(dvec2(origin_in_lpxs.x as f64, origin_in_lpxs.y as f64));
-                    turtle.allocate_width(used_size_in_lpxs.width as f64);
-                    turtle.allocate_height(row_h);
-                } else {
-                    let turtle = cx.turtle_mut();
-                    turtle.allocate_height(row_h);
-                    turtle.allocate_width(
-                        (row.width_without_hanging_in_lpxs() * self.font_scale) as f64,
-                    );
+                    cx.turtle_mut()
+                        .move_to(dvec2(origin_in_lpxs.x as f64, origin_in_lpxs.y as f64));
                 }
+                self.allocate_row_width(cx, row);
+                cx.turtle_mut().allocate_height(row_h);
 
                 // Set wrap spacing from this row's line-spacing metrics.
                 cx.turtle_mut().set_wrap_spacing(
@@ -2513,7 +2510,7 @@ impl DrawText {
             self.extend_area = saved_extend_area;
             self.flush_slug_textures_if_allowed(cx);
         } else {
-            // ── SINGLE-WALK path (single-row text, reuse mode, or Linux/Win) ──
+            // ── SINGLE-WALK path (single-row text, reuse mode, or left-aligned on Linux/Win) ──
             // A wrapped run's rows share one batch, so the whole run drops to center its first
             // row on taller content before it. The layout already pulled the later rows up by it.
             let run_drop = if text.rows.len() > 1 { first_row_drop } else { 0.0 };
@@ -2546,7 +2543,7 @@ impl DrawText {
                 }
             }
 
-            self.draw_text(cx, origin_in_lpxs, &text);
+            self.draw_rows(cx, origin_in_lpxs, &text.rows);
 
             if !callback_before_text {
                 for (row_index, row) in text.rows.iter().enumerate() {
@@ -2577,9 +2574,10 @@ impl DrawText {
                 - last_row.ascender_in_lpxs) as f64;
 
             if text.rows.len() == 1 {
+                cx.turtle_mut()
+                    .move_to(dvec2(origin_in_lpxs.x as f64, origin_in_lpxs.y as f64));
+                self.allocate_row_width(cx, last_row);
                 let turtle = cx.turtle_mut();
-                turtle.move_to(dvec2(origin_in_lpxs.x as f64, origin_in_lpxs.y as f64));
-                turtle.allocate_width(used_size_in_lpxs.width as f64);
                 turtle.allocate_height(used_size_in_lpxs.height as f64);
                 turtle.move_to(new_turtle_pos);
                 turtle.set_wrap_spacing(wrap_spacing);
@@ -2701,6 +2699,15 @@ impl DrawText {
         text
     }
 
+    /// Allocates the width of `row`, which starts at the turtle's position.
+    fn allocate_row_width(&self, cx: &mut Cx2d, row: &LaidoutRow) {
+        let turtle = cx.turtle_mut();
+        if let Some(text_end_in_lpxs) = row.text_end_in_lpxs() {
+            turtle.allocate_width((text_end_in_lpxs * self.font_scale) as f64);
+        }
+        turtle.allocate_hanging_width((row.width_without_hanging_in_lpxs() * self.font_scale) as f64);
+    }
+
     /// The floor a resumable run passes to the layouter under Center or Baseline wrapping: how
     /// far the current row reaches below the run's first-row top (`font_scale` divided out), so
     /// its second row clears taller inline content. Every layout of a run must pass this value.
@@ -2740,15 +2747,18 @@ impl DrawText {
     }
 
     /// Whether a wrapped run draws as one immovable batch. The per-row path (macOS, iOS,
-    /// Android, web) aligns each row on its own and needs a fresh draw.
-    fn draws_wrapped_run_as_single_walk(&self) -> bool {
-        cfg!(any(target_os = "linux", target_os = "windows")) || self.many_instances.is_some()
+    /// Android, web, and wherever rows aren't left-aligned) aligns each row on its own and
+    /// needs a fresh draw.
+    fn draws_wrapped_run_as_single_walk(&self, cx: &Cx2d) -> bool {
+        let is_left_aligned = cx.turtle().align().x == 0.0;
+        (cfg!(any(target_os = "linux", target_os = "windows")) && is_left_aligned)
+            || self.many_instances.is_some()
     }
 
     /// How far a single-walk run's first row must sit below the turtle row's top so that
     /// taller content before it on the row can align to it (see `Cx2d::row_anchor_drop`).
     fn first_row_anchor_drop(&self, cx: &Cx2d) -> f64 {
-        if !self.draws_wrapped_run_as_single_walk() {
+        if !self.draws_wrapped_run_as_single_walk(cx) {
             return 0.0;
         }
         self.align_row_height.map_or(0.0, |height| {
@@ -2813,12 +2823,13 @@ impl DrawText {
         if self.is_hidden { &[] } else { &row.glyphs }
     }
 
-    fn draw_text(&mut self, cx: &mut Cx2d, origin_in_lpxs: Point<f32>, text: &LaidoutText) {
+    /// Draws `rows` of a text that starts at `origin_in_lpxs`, as one batch.
+    fn draw_rows(&mut self, cx: &mut Cx2d, origin_in_lpxs: Point<f32>, rows: &[LaidoutRow]) {
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         {
             self.update_draw_vars(cx);
             self.glyph_depth = self.draw_depth;
-            let use_slug_this_frame = self.slug_run_is_ready(cx, text);
+            let use_slug_this_frame = self.slug_run_is_ready(cx, rows);
             let slug_area_was_empty = self
                 .slug_draw
                 .as_ref()
@@ -2836,7 +2847,7 @@ impl DrawText {
             let mut drew_raster_this_frame = false;
             let mut drew_slug_this_frame = false;
 
-            for row in &text.rows {
+            for row in rows {
                 let row_origin = origin_in_lpxs + Size::from(row.origin_in_lpxs) * self.font_scale;
                 for glyph in self.get_drawn_glyphs(row) {
                     use crate::text::geom::Point;
@@ -2987,7 +2998,7 @@ impl DrawText {
             self.update_draw_vars(cx);
             if let Some(mut instances) = self.many_instances.take() {
                 self.glyph_depth = self.draw_depth;
-                for row in &text.rows {
+                for row in rows {
                     self.draw_row(
                         cx,
                         origin_in_lpxs + Size::from(row.origin_in_lpxs) * self.font_scale,
@@ -3002,7 +3013,7 @@ impl DrawText {
                 return;
             };
             self.glyph_depth = self.draw_depth;
-            for row in &text.rows {
+            for row in rows {
                 self.draw_row(
                     cx,
                     origin_in_lpxs + Size::from(row.origin_in_lpxs) * self.font_scale,

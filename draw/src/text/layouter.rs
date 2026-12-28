@@ -1705,6 +1705,15 @@ impl LaidoutRow {
         self.width_in_lpxs - self.hanging_width_in_lpxs
     }
 
+    /// Where the row's last glyph that isn't white space ends, or `None` if there's only white space.
+    pub fn text_end_in_lpxs(&self) -> Option<f32> {
+        self.glyphs
+            .iter()
+            .rev()
+            .find(|glyph| !self.text[glyph.cluster..].starts_with(is_hangable_white_space))
+            .map(|glyph| glyph.origin_in_lpxs.x + glyph.advance_in_lpxs())
+    }
+
     /// The wrap gap below this row under the flow rule: the flow's spacing or this row's own,
     /// whichever is larger, as the flow itself would use. `None` under font-metric spacing.
     pub fn wrap_spacing_below_in_lpxs(&self) -> Option<f32> {

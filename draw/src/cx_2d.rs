@@ -5,7 +5,7 @@ use {
         makepad_math::{Rect, Vec2Index, Vec2d},
         makepad_platform::{DrawListId, DrawPassId, LiveId},
         makepad_script::ScriptNew,
-        turtle::{AlignEntry, FinishedWalk, Layout, Turtle, Walk},
+        turtle::{AlignEntry, FinishedRow, FinishedWalk, Layout, Turtle, Walk},
     },
     std::{ops::Deref, ops::DerefMut},
 };
@@ -21,7 +21,7 @@ pub struct Cx2d<'a, 'b> {
 
     //pub (crate) overlay_sweep_lock: Option<Rc<RefCell<Area>>>,
     pub(crate) turtles: Vec<Turtle>,
-    pub(crate) finished_rows: Vec<usize>,
+    pub(crate) finished_rows: Vec<FinishedRow>,
     pub(crate) finished_walks: Vec<FinishedWalk>,
     pub(crate) turtle_clips: Vec<(Vec2d, Vec2d)>,
     pub(crate) align_list: Vec<AlignEntry>,
@@ -47,7 +47,7 @@ pub struct Cx2d<'a, 'b> {
 #[derive(Default)]
 struct Cx2dScratch {
     turtles: Vec<Turtle>,
-    finished_rows: Vec<usize>,
+    finished_rows: Vec<FinishedRow>,
     finished_walks: Vec<FinishedWalk>,
     turtle_clips: Vec<(Vec2d, Vec2d)>,
     align_list: Vec<AlignEntry>,

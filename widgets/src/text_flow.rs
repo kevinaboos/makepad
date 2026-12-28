@@ -402,13 +402,7 @@ struct BoxJoins {
 
 /// Returns how wide the white space that `row` ends with is.
 fn get_trailing_white_space_width_in_lpxs(row: &LaidoutRow) -> f32 {
-    let text_end_in_lpxs = row
-        .glyphs
-        .iter()
-        .rev()
-        .find(|glyph| !row.text[glyph.cluster..].starts_with(is_hangable_white_space))
-        .map_or(0.0, |glyph| glyph.origin_in_lpxs.x + glyph.advance_in_lpxs());
-    (row.width_without_hanging_in_lpxs() - text_end_in_lpxs).max(0.0)
+    (row.width_without_hanging_in_lpxs() - row.text_end_in_lpxs().unwrap_or(0.0)).max(0.0)
 }
 
 /// The end of the last row of a box that we left open for the next part of the box to join.
@@ -1029,11 +1023,6 @@ pub struct TextFlow {
     pub table_num_columns: usize,
     #[rust]
     is_in_table_cell: bool,
-    /// Horizontal text alignment applied by the layouter within the
-    /// currently active table cell. Set by `begin_table_cell`, cleared
-    /// by `end_table_cell`. Outside a cell it is always 0.0 (left).
-    #[rust]
-    pub cell_text_align_x: f64,
     #[rust]
     pub in_table_header: bool,
     #[rust]
@@ -1396,16 +1385,7 @@ impl TextFlow {
             None
         };
         match ellipsis_x {
-            Some(ellipsis_x) if ellipsis_x < pos.x => {
-                cx.update_clip_rect_at(
-                    hold.clip_index,
-                    Rect {
-                        pos: dvec2(-1e7, -1e7),
-                        size: dvec2(ellipsis_x + 1e7, 2e7),
-                    },
-                );
-                cx.pop_clip_rect();
-            }
+            Some(ellipsis_x) if ellipsis_x < pos.x => cx.cut_row_at(hold.clip_index, ellipsis_x),
             _ => cx.remove_clip_rect_at(hold.clip_index),
         }
         if let Some(ellipsis_x) = ellipsis_x {
@@ -1923,7 +1903,6 @@ impl TextFlow {
         self.table_row_is_header = false;
         self.table_is_first_row = false;
         self.open_table_rows.clear();
-        self.cell_text_align_x = 0.0;
         self.pending_block_margin = 0.0;
         self.applied_block_margin = None;
         self.is_at_block_start = true;
@@ -2991,8 +2970,7 @@ impl TextFlow {
     /// Begin a table cell with horizontal alignment of its contents.
     ///
     /// `align_x` follows `Layout::align.x` semantics: 0.0 = left, 0.5 = center,
-    /// 1.0 = right. For wrapped multi-row content, the whole content block is
-    /// shifted by the same amount (not aligned per-row).
+    /// 1.0 = right. Each row of wrapped content is aligned on its own.
     pub fn begin_table_cell(&mut self, cx: &mut Cx2d, align_x: f64) {
         // Every cell of a row we draw draws its box, so the row keeps its shape after a cut.
         let is_in_drawn_row = self.skipped_block_depth == 0 && matches!(self.open_table_rows.last(), Some(Some(_)));
@@ -3021,7 +2999,6 @@ impl TextFlow {
         }
         self.mark_as_line_start();
         self.is_in_table_cell = true;
-        self.cell_text_align_x = align_x;
         self.is_at_block_start = true;
     }
 
@@ -3035,7 +3012,6 @@ impl TextFlow {
             row.max_lines_drawn = row.max_lines_drawn.max(self.lines_drawn);
         }
         self.is_in_table_cell = false;
-        self.cell_text_align_x = 0.0;
         // Drop any trailing block margin inside the cell; the cell itself counts as content.
         self.pending_block_margin = 0.0;
         self.is_at_block_start = false;
@@ -3333,10 +3309,6 @@ impl TextFlow {
             self.draw_text.text_style.font_size = *font_size as _;
             self.draw_text.color = font_color;
             self.draw_text.temp_y_shift = top_drop + y_shift_scale + baseline_shift;
-            self.draw_text.layout_align = Align {
-                x: self.cell_text_align_x,
-                y: 0.0,
-            };
 
             // Widget-level max_lines: compute how many layouter rows this run is allowed. A "continuation"
             // run starts mid-line or on a row something already charged, so its first row shares that line.
@@ -3613,7 +3585,6 @@ impl TextFlow {
                     db.code_color = db.mark_color;
                 }
                 let mut row_index = 0;
-                let is_shrinking_to_content = self.is_shrinking_to_content;
                 let result = dt.draw_laidout_resumable_with_background(cx, text, laidout_text, |cx, text_rect, _| {
                     // Each row has the box's padding on both sides, but where another part of the box joins it.
                     let is_first_row = row_index == 0;
@@ -3638,11 +3609,9 @@ impl TextFlow {
                     db.block_type = inline_box.get_block_type();
                     db.joined_sides = vec2(joins_start as u8 as f32, joins_end as u8 as f32);
                     db.draw_abs(cx, rect);
-                    if is_shrinking_to_content {
-                        // Each row's box ends past its text, so that takes up width too.
-                        let pos_x = cx.turtle().pos().x;
-                        cx.turtle_mut().allocate_width(rect.pos.x + rect.size.x - pos_x);
-                    }
+                    // Each row's box ends past its text, so that takes up width too.
+                    let pos_x = cx.turtle().pos().x;
+                    cx.turtle_mut().allocate_width(rect.pos.x + rect.size.x - pos_x);
                     if joins_end {
                         let mut areas = joined_box_end.map_or_else(SmallVec::new, |joined_box_end| joined_box_end.areas);
                         areas.push(db.draw_vars.area);
@@ -3891,15 +3860,15 @@ impl TextFlow {
         })
     }
 
-    /// Walks the margin beside an inline box, which hangs like white space at the end of a row,
-    /// so it doesn't count toward the width that we shrink to.
+    /// Moves past the margin beside an inline box, which hangs like white space at the end of a row,
+    /// so it doesn't count toward the width that we shrink to or align.
     fn walk_hanging_margin(cx: &mut Cx2d, margin: f64, is_shrinking_to_content: bool) -> Rect {
-        let used_width = cx.turtle().used_width();
-        let rect = TextFlow::walk_margin(cx, margin);
-        if is_shrinking_to_content {
-            let used_height = cx.turtle().used_height();
-            cx.turtle_mut().set_used(used_width, used_height);
+        let turtle = cx.turtle_mut();
+        let rect = Rect { pos: turtle.pos(), size: dvec2(margin, 0.0) };
+        if !is_shrinking_to_content {
+            turtle.allocate_hanging_width(margin);
         }
+        turtle.move_right(margin);
         rect
     }
 
