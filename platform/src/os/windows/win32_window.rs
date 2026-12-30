@@ -728,13 +728,14 @@ impl Win32Window {
 
         // `size` is the app's desired client (inner) size (`create_inner_size`).
         self.set_inner_size(size);
-        if self.is_fullscreen {
-            self.maximize();
-        } else if !self.is_popup {
+        if !self.is_popup {
             // A restored size and position are only as good as the display layout they were
-            // saved on. Popups are placed against their parent and left alone; a maximized
-            // window is the system's to place.
+            // saved on. Popups are placed against their parent and left alone.
             self.fit_to_screens();
+        }
+        if self.is_fullscreen {
+            // It goes back to the size and position above once it's no longer maximized.
+            self.maximize();
         }
         self.last_window_geom = self.get_window_geom();
         self.initializing = false;
@@ -1858,10 +1859,10 @@ impl Win32Window {
     /// Moving a window does not change what it draws, so unlike [`Self::send_change_event`]
     /// this asks for no repaint; it only keeps the published geometry — which is what an app
     /// persists — in step with where the window actually is. Nothing is dispatched when the
-    /// geometry is unchanged, which is also what makes this safe to call for a minimize,
-    /// where `outer_rect` keeps answering from the restored placement.
+    /// geometry is unchanged, or for a minimize, which would make a maximized window look as
+    /// if it no longer was.
     pub fn send_move_event(&mut self) {
-        if self.initializing {
+        if self.initializing || self.is_iconic() {
             return;
         }
         let new_geom = self.get_window_geom();

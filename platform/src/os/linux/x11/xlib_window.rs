@@ -3,7 +3,7 @@ use {
     crate::{
         area::Area, cursor::MouseCursor, display_context::NativeAppearance, event::*,
         makepad_math::{dvec2, Rect, Vec2d},
-        os::linux::{kde_color_scheme::find_kde_color_scheme, x11::x11_screen::x11_screens},
+        os::linux::{kde_color_scheme::find_kde_color_scheme, x11::x11_screen::{window_cardinals, x11_screens}},
         screen::{fit_window_rect_to_screens, sanitize_resize},
         window::WindowId,
     },
@@ -976,13 +976,15 @@ impl XlibWindow {
         }
     }
 
-    /// The window's top-left corner in physical screen pixels; see [`Self::set_position`]
-    /// for why positions are not scaled the way sizes are.
+    /// The window's top-left corner in physical screen pixels, including the title bar and
+    /// borders that the window manager added; see [`Self::set_position`] for why positions are
+    /// not scaled the way sizes are.
     pub fn get_position(&self) -> Vec2d {
         unsafe {
             let display = get_xlib_app_global().display;
             let default_screen = x11_sys::XDefaultScreen(display);
             let root_window = x11_sys::XRootWindow(display, default_screen);
+            let window = self.window.unwrap();
             let mut x: c_int = 0;
             let mut y: c_int = 0;
             let mut child = mem::MaybeUninit::uninit();
@@ -991,7 +993,7 @@ impl XlibWindow {
             // XTranslateCoordinates gives the correct root-relative (screen) position.
             x11_sys::XTranslateCoordinates(
                 display,
-                self.window.unwrap(),
+                window,
                 root_window,
                 0,
                 0,
@@ -999,9 +1001,16 @@ impl XlibWindow {
                 &mut y,
                 child.as_mut_ptr(),
             );
+            // The window manager takes a position for the frame it draws around the window.
+            // This property has the frame's left, right, top and bottom widths.
+            let atom = get_xlib_app_global().atoms.net_frame_extents;
+            let (left, top) = match window_cardinals(window, atom)[..] {
+                [left, _, top, _] => (left, top),
+                _ => (0, 0),
+            };
             Vec2d {
-                x: x as f64,
-                y: y as f64,
+                x: x as f64 - left as f64,
+                y: y as f64 - top as f64,
             }
         }
     }

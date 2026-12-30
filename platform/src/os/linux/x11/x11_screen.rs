@@ -29,7 +29,15 @@ unsafe fn root_cardinals(name: &str) -> Vec<c_long> {
         let screen = x11_sys::XDefaultScreen(display);
         x11_sys::XRootWindow(display, screen)
     };
+    unsafe { window_cardinals(root, atom) }
+}
 
+/// Reads a `CARDINAL` array property from `window`, or an empty vector if it has none.
+pub(super) unsafe fn window_cardinals(
+    window: x11_sys::Window,
+    atom: x11_sys::Atom,
+) -> Vec<c_long> {
+    let display = get_xlib_app_global().display;
     let mut actual_type: x11_sys::Atom = 0;
     let mut actual_format: c_int = 0;
     let mut n_items: c_ulong = 0;
@@ -40,7 +48,7 @@ unsafe fn root_cardinals(name: &str) -> Vec<c_long> {
     let status = unsafe {
         x11_sys::XGetWindowProperty(
             display,
-            root,
+            window,
             atom,
             0,
             64,

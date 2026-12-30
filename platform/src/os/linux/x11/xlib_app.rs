@@ -1697,6 +1697,7 @@ pub struct XlibAtoms {
     pub clipboard: x11_sys::Atom,
     pub primary: x11_sys::Atom,
     pub net_wm_moveresize: x11_sys::Atom,
+    pub net_frame_extents: x11_sys::Atom,
     pub net_wm_icon: x11_sys::Atom,
     pub net_wm_window_type: x11_sys::Atom,
     pub net_wm_window_type_popup_menu: x11_sys::Atom,
@@ -1733,6 +1734,11 @@ impl XlibAtoms {
                 net_wm_moveresize: x11_sys::XInternAtom(
                     display,
                     "_NET_WM_MOVERESIZE\0".as_ptr() as *const _,
+                    0,
+                ),
+                net_frame_extents: x11_sys::XInternAtom(
+                    display,
+                    "_NET_FRAME_EXTENTS\0".as_ptr() as *const _,
                     0,
                 ),
                 net_wm_icon: x11_sys::XInternAtom(
