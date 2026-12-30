@@ -198,6 +198,10 @@ impl Widget for DesktopButton {
             self.draw_bg.redraw(cx);
         }
 
+        if let Event::ClearHover = event {
+            self.animator_cut(cx, ids!(hover.off));
+        }
+
         match event.hits(cx, self.draw_bg.area()) {
             // only a primary click/touch counts, so e.g. a right-click or the mouse's
             // back button over the close button doesn't close the window

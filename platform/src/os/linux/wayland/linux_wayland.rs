@@ -409,7 +409,7 @@ impl WaylandCx {
                 if let Some(opengl_cx) = self.cx.borrow().os.opengl_cx.as_ref() {
                     opengl_cx.swap_wait.set(std::time::Duration::ZERO);
                 }
-                {
+                if self.cx.borrow().has_open_window() {
                     let mut cx = self.cx.borrow_mut();
                     let time_now = state.time_now();
                     if cx.new_next_frames.len() != 0 {
@@ -478,12 +478,7 @@ impl WaylandCx {
                 // poll-spinning would just burn CPU re-running next-frame/draw events;
                 // wait instead. The callback (like any other socket event or timer)
                 // wakes the select loop, which dispatches it and paints again.
-                let cx = self.cx.borrow();
-                let has_work = cx.any_passes_dirty()
-                    || cx.need_redrawing()
-                    || cx.new_next_frames.len() != 0
-                    || cx.screenshot_requests.len() > 0
-                    || cx.demo_time_repaint;
+                let has_work = self.cx.borrow().has_frame_work();
                 return if has_work && !state.any_frame_callback_pending() {
                     EventFlow::Poll
                 } else {
@@ -634,13 +629,7 @@ impl WaylandCx {
                 }
             }
         }
-        let cx = self.cx.borrow();
-        if cx.any_passes_dirty()
-            || cx.need_redrawing()
-            || cx.new_next_frames.len() != 0
-            || cx.screenshot_requests.len() > 0
-            || cx.demo_time_repaint
-        {
+        if self.cx.borrow().has_frame_work() {
             return EventFlow::Poll;
         } else {
             return EventFlow::Wait;
@@ -660,12 +649,13 @@ impl WaylandCx {
         // if the app's clocks are held up or a window that could present has a dirty pass,
         // and while a paste is still coming in. A dirty pass that's just waiting on its own
         // window's callback needs nothing.
-        let clocks_waiting = cx.need_redrawing()
-            || !cx.new_next_frames.is_empty()
-            || !cx.screenshot_requests.is_empty()
-            || cx.demo_time_repaint;
+        let clocks_waiting = cx.has_open_window()
+            && (cx.need_redrawing()
+                || !cx.new_next_frames.is_empty()
+                || !cx.screenshot_requests.is_empty()
+                || cx.demo_time_repaint);
         let windows_held = state.all_windows_frame_callback_pending();
-        let can_present = cx.any_passes_dirty() && !windows_held;
+        let can_present = cx.has_open_window() && cx.any_passes_dirty() && !windows_held;
         // A `time_fps` frame can't present while every window waits on its callback, which wakes us instead.
         let time_fps_wait = cx
             .time_repaint_at()
@@ -764,7 +754,7 @@ impl WaylandCx {
         }
         if let Some(index) = state.windows.iter().position(|w| w.window_id == window_id) {
             state.windows.remove(index);
-            if state.windows.is_empty() {
+            if state.windows.is_empty() && cx.quit_on_last_window_closed {
                 return EventFlow::Exit;
             }
         } else if let Some(index) = state.popups.iter().position(|w| w.window_id == window_id) {
@@ -871,7 +861,7 @@ impl WaylandCx {
                     cx_window.os_dpi_factor = Some(native_geom.dpi_factor);
                     let layout_geom = cx_window.native_window_geom_to_layout(native_geom);
                     cx_window.window_geom = layout_geom;
-                    cx_window.is_created = true;
+                    cx.on_window_created(window_id);
                 }
                 CxOsOp::CreatePopupWindow {
                     window_id,
@@ -923,7 +913,7 @@ impl WaylandCx {
                         self.close_popup_children(state, window_id);
                         self.close_popup_window(state, window_id, None);
                         cx = self.cx.borrow_mut();
-                        if state.windows.is_empty() {
+                        if state.windows.is_empty() && cx.quit_on_last_window_closed {
                             ret = EventFlow::Exit;
                         }
                         continue;
@@ -1398,7 +1388,9 @@ impl WaylandCx {
         // Skip the eglMakeCurrent + full pass-list scan when there is nothing to draw.
         // Time-animated passes don't turn dirty until compute_pass_repaint_order,
         // so demo_time_repaint, or a `time_fps` frame coming due, must keep us rendering.
-        if !cx.any_passes_dirty() && !cx.demo_time_repaint && !cx.is_time_repaint_due(frame_time, 0.0) {
+        let is_idle =
+            !cx.any_passes_dirty() && !cx.demo_time_repaint && !cx.is_time_repaint_due(frame_time, 0.0);
+        if is_idle || !cx.has_open_window() {
             // This still binds our context while retirement work is pending.
             cx.maintain_instance_retirements();
             return;

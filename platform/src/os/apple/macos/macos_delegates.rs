@@ -205,11 +205,14 @@ pub fn define_app_delegate() -> *const Class {
         wake_event_loop();
     }
 
-    extern "C" fn application_should_handle_reopen(_: &Object, _: Sel, _: ObjcId, _: BOOL) -> BOOL {
+    extern "C" fn application_should_handle_reopen(_: &Object, _: Sel, _: ObjcId, has_visible: BOOL) -> BOOL {
         // A Dock, Finder or Spotlight launch while we wait in the background means the user wants the UI.
         if crate::background_launch::is_waiting_for_ui() {
             Cx::request_ui();
             return NO;
+        }
+        if has_visible == NO {
+            MacosApp::do_callback(MacosEvent::ReopenRequested);
         }
         YES
     }

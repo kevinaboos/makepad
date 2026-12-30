@@ -505,4 +505,14 @@ impl OpenglWindow {
             false
         }
     }
+
+    /// Closes the window, after freeing its EGL surface, which would leak otherwise.
+    pub fn close(mut self, opengl_cx: &OpenglCx) {
+        // EGL keeps a surface around for as long as it's current.
+        opengl_cx.make_current();
+        unsafe {
+            (opengl_cx.libegl.eglDestroySurface.unwrap())(opengl_cx.egl_display, self.egl_surface);
+        }
+        self.xlib_window.close_window();
+    }
 }

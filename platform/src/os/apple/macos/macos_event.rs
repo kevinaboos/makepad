@@ -13,6 +13,8 @@ use crate::{
 #[derive(Debug, Clone)]
 pub enum MacosEvent {
     AppQuitRequested,
+    /// The Dock icon got clicked, or the app got launched again, and it shows no window.
+    ReopenRequested,
     /// AppKit finished launching us; a background launch was for a notification action.
     LaunchFinished { is_background: bool },
     /// A wake while a background launch waits for its UI, maybe with a request to start it or quit.

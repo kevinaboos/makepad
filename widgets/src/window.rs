@@ -1678,7 +1678,8 @@ impl WindowRef {
     /// un-maximizes back to. Wayland ignores `position`; the protocol has no way for a
     /// client to place its own toplevel.
     ///
-    /// This only works in app startup, before the window is created.
+    /// This only matters when the window gets created: at app startup, or later on when it was
+    /// closed and [`activate`](Self::activate) opens it again.
     pub fn configure_window(
         &self,
         cx: &mut Cx,
@@ -1814,6 +1815,8 @@ impl Widget for Window {
             Event::WindowCloseRequested(ev) => ev.window_id != self.window.window_id(),
             Event::WindowClosed(ev) => {
                 if ev.window_id == self.window.window_id() {
+                    // The pointer doesn't leave a closed window, so this one would still look hovered once it opens again.
+                    cx.clear_all_hovers();
                     cx.widget_action(uid, WindowAction::WindowClosed)
                 }
                 true

@@ -535,6 +535,9 @@ impl XlibWindow {
                     xlib_app.release_popup_grab(window);
                 }
                 xlib_app.window_map.remove(&window);
+                if let Some(xim_context) = self.xic.take() {
+                    x11_sys::XDestroyIC(xim_context.xic);
+                }
                 x11_sys::XDestroyWindow(xlib_app.display, window);
             }
         }

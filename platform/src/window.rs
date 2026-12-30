@@ -314,6 +314,12 @@ impl CxWindowPool {
             .map(|(index, item)| WindowId(index, item.generation))
     }
 
+    /// The app's first window that still exists, open or not, which is usually its main one.
+    #[allow(dead_code)]
+    pub(crate) fn first_window(&self) -> Option<WindowId> {
+        self.id_iter().find(|id| !self.0.is_free(id.0) && !self[*id].is_popup)
+    }
+
     /// Returns physical slot zero with its current generation, if it exists.
     #[cfg(any(target_arch = "wasm32", test))]
     pub(crate) fn current_id_zero(&self) -> Option<WindowId> {
@@ -657,7 +663,8 @@ impl WindowHandle {
         cx.windows[self.window_id()].main_pass_id = Some(pass.draw_pass_id());
         cx.passes[pass.draw_pass_id()].parent = CxDrawPassParent::Window(self.window_id());
     }
-    /// Startup-only: seeds what `CxOsOp::CreateWindow` builds the native window from.
+    /// Seeds what `CxOsOp::CreateWindow` builds the native window from, at startup or when a
+    /// closed window opens again. It has no effect on an open window.
     ///
     /// `is_fullscreen` is the legacy maximize-or-fullscreen flag `window_geom` reports.
     /// x11/Wayland/Win32 create maximized for it, macOS creates fullscreen. See

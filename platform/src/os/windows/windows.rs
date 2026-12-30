@@ -76,11 +76,11 @@ impl Cx {
         if background_launch::begin(is_com_server_launch) {
             cx.borrow_mut().start_ui();
         }
-        // The 8 ms signal-poll heartbeat. This used to be armed TWICE — once as
+        // The signal-poll heartbeat. This used to be armed TWICE — once as
         // `start_timer(0, 0.008, true)` (which maps id 0 onto a SignalPoll timer)
         // and once here — so every idle tick ran the whole signal/action/network
         // drain twice and posted two WM_TIMERs.
-        with_win32_app(|app| app.start_signal_poll());
+        with_win32_app(|app| app.start_signal_poll(SIGNAL_POLL_MS));
         Win32App::event_loop();
     }
 
@@ -244,11 +244,14 @@ impl Cx {
                         )
                     })
                 {
-                    if user_closed {
-                        crate::remote::note_user_closed_last_window();
+                    if self.quit_on_last_window_closed {
+                        if user_closed {
+                            crate::remote::note_user_closed_last_window();
+                        }
+                        self.call_event_handler(&Event::Shutdown);
+                        return EventFlow::Exit;
                     }
-                    self.call_event_handler(&Event::Shutdown);
-                    return EventFlow::Exit;
+                    with_win32_app(|app| app.start_signal_poll(SIGNAL_POLL_WINDOWLESS_MS));
                 }
             }
             Win32Event::Beat {
@@ -301,6 +304,14 @@ impl Cx {
                 // `BeatSource::credit_held` — the credit cannot be handed back.
             }
             Win32Event::Paint => {
+                // Without a window, the signal poll is slow, so whatever woke us checks for signals too.
+                if !self.has_open_window() {
+                    if let EventFlow::Exit =
+                        self.win32_event_callback(Win32Event::Signal, d3d11_cx, d3d11_windows)
+                    {
+                        return EventFlow::Exit;
+                    }
+                }
                 // The unscoped tick: no window flip is driving it (a resize/drag
                 // heartbeat, a geometry echo, or the beat's wait timing out because
                 // nothing is being composited). Paint every dirty pass and stamp the
@@ -492,16 +503,7 @@ impl Cx {
         let mut time_fps_wake = None;
         let flow = if d3d11_cx.device_lost.get() {
             EventFlow::Wait
-        } else if self.any_passes_dirty()
-            || self.need_redrawing()
-            || self.new_next_frames.len() != 0
-            // A time-driven shader's pass only turns dirty in the next compute_pass_repaint_order.
-            || self.demo_time_repaint
-            // A pending screenshot must never be left asleep in `GetMessageW`:
-            // nothing else would wake the loop to render the frame it needs.
-            || !self.screenshot_requests.is_empty()
-            || self.os.video_players.values().any(|p| p.keep_polling())
-        {
+        } else if self.has_frame_work() || self.os.video_players.values().any(|p| p.keep_polling()) {
             EventFlow::Poll
         } else {
             if let Some(due) = self.time_repaint_at() {
@@ -553,6 +555,7 @@ impl Cx {
         d3d11_cx: &mut D3d11Cx,
         d3d11_windows: &mut Vec<D3d11Window>,
     ) {
+        let has_window = self.has_open_window();
         // Poll video players for new frames
         if full && !self.os.video_players.is_empty() {
             let mut players = std::mem::take(&mut self.os.video_players);
@@ -628,14 +631,14 @@ impl Cx {
             // on the empty half of the ticks. Wait mode skips Paint on the 8ms
             // signal-poll timer, so the video freezes until the next mouse/input
             // message wakes GetMessageW.
-            if needs_repaint {
+            if needs_repaint && has_window {
                 self.new_next_frame();
             }
         }
         // Only the tick that owns the app clock advances animations: a secondary
         // window's beat fires once per ITS refresh, and stepping NextFrame there
         // too would run every animation at N× speed in a multi-window app.
-        if full {
+        if full && has_window {
             if self.new_next_frames.len() != 0 {
                 with_win32_app(|app| app.frame_trace.next_frame(time_now));
                 self.call_next_frame_event(time_now);
@@ -644,7 +647,7 @@ impl Cx {
                 self.new_next_frame();
             }
         }
-        if self.need_redrawing() {
+        if has_window && self.need_redrawing() {
             self.call_draw_event(time_now);
             self.hlsl_compile_shaders(&d3d11_cx);
         } else {
@@ -652,7 +655,7 @@ impl Cx {
         }
         // ok here we send out to all our childprocesses
 
-        let presented = self.handle_repaint(d3d11_windows, d3d11_cx);
+        let presented = has_window && self.handle_repaint(d3d11_windows, d3d11_cx);
         // A presenting pass blocks in the frame-latency wait or Present, pacing
         // the Poll loop to the display. A pass that presents nothing has no
         // blocking call at all, so a NextFrame listener that re-arms without
@@ -673,13 +676,12 @@ impl Cx {
         // dropped a frame.
         if !presented {
             let video_pacing = self.os.video_players.values().any(|p| p.keep_polling());
-            let nothing_can_present = !d3d11_windows.is_empty()
-                && d3d11_windows.iter().all(|w| {
-                    w.device_lost || w.occluded_since.is_some() || w.win32_window.is_iconic()
-                });
+            let nothing_can_present = d3d11_windows.iter().all(|w| {
+                w.device_lost || w.occluded_since.is_some() || w.win32_window.is_iconic()
+            });
             // A time repaint that only painted offscreen passes has no flip to pace it either.
             let wake_only = self.demo_time_repaint && !self.any_passes_dirty();
-            if !self.new_next_frames.is_empty() || self.any_passes_dirty() || video_pacing || wake_only {
+            if self.has_frame_work() || video_pacing {
                 let ms = if video_pacing || nothing_can_present || wake_only { 8 } else { 1 };
                 std::thread::sleep(std::time::Duration::from_millis(ms));
             }
@@ -1023,12 +1025,15 @@ impl Cx {
                     window.window_geom =
                         window.native_window_geom_to_layout(d3d11_window.window_geom.clone());
                     d3d11_windows.push(d3d11_window);
-                    window.is_created = true;
                     geom_changes.push(WindowGeomChangeEvent {
                         window_id,
                         old_geom: window.window_geom.clone(),
                         new_geom: window.window_geom.clone(),
                     });
+                    if !self.has_open_window() {
+                        with_win32_app(|app| app.start_signal_poll(SIGNAL_POLL_MS));
+                    }
+                    self.on_window_created(window_id);
                 }
                 CxOsOp::CreatePopupWindow {
                     window_id,

@@ -223,6 +223,7 @@ pub struct Cx {
     pub(crate) pending_window_geom_changes: Vec<WindowGeomChangeEvent>,
     pub(crate) clear_hover_queued: bool,
     pub(crate) app_activity: AppActivity,
+    pub(crate) quit_on_last_window_closed: bool,
 
     pub debug: Debug,
 
@@ -1054,6 +1055,7 @@ impl Cx {
             pending_window_geom_changes: Default::default(),
             clear_hover_queued: false,
             app_activity: Default::default(),
+            quit_on_last_window_closed: true,
 
             widget_tree_dump_requests: Default::default(),
             widget_snapshot_requests: Default::default(),

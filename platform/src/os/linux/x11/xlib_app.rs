@@ -1181,7 +1181,7 @@ impl XlibApp {
                             let window = &mut (*window_ptr);
                             let window_id = window.window_id;
                             if window.send_close_requested_event() {
-                                window.close_window();
+                                // Whoever handles this closes the window.
                                 window.do_callback(XlibEvent::WindowClosed(WindowClosedEvent {
                                     window_id,
                                 }));

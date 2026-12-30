@@ -175,8 +175,8 @@ impl X11Cx {
                             xlib_app.release_popup_grab(xid);
                         }
                     }
-                    opengl_windows.remove(index);
-                    if opengl_windows.len() == 0 {
+                    opengl_windows.remove(index).close(cx.os.opengl_cx.as_ref().unwrap());
+                    if opengl_windows.len() == 0 && cx.quit_on_last_window_closed {
                         xlib_app.terminate_event_loop();
                         cx.call_event_handler(&Event::Shutdown);
                         return EventFlow::Exit;
@@ -199,7 +199,7 @@ impl X11Cx {
                         return EventFlow::Exit;
                     }
                 }
-                {
+                if self.cx.borrow().has_open_window() {
                     let mut cx = self.cx.borrow_mut();
                     let time_now = xlib_app.time_now();
                     if cx.new_next_frames.len() != 0 {
@@ -377,12 +377,7 @@ impl X11Cx {
         let cx = self.cx.borrow();
         let time_fps_wait = cx.time_repaint_at().map(|at| at - xlib_app.time_now());
         xlib_app.ui_wait_limit = cx.ui_wait_limit(time_fps_wait);
-        if cx.any_passes_dirty()
-            || cx.need_redrawing()
-            || cx.new_next_frames.len() != 0
-            || cx.screenshot_requests.len() > 0
-            || cx.demo_time_repaint
-        {
+        if cx.has_frame_work() {
             EventFlow::Poll
         } else {
             EventFlow::Wait
@@ -397,7 +392,9 @@ impl X11Cx {
             // Time-animated passes don't turn dirty until compute_pass_repaint_order,
             // so demo_time_repaint, or a `time_fps` frame coming due, must keep us rendering.
             let mut cx = self.cx.borrow_mut();
-            if !cx.any_passes_dirty() && !cx.demo_time_repaint && !cx.is_time_repaint_due(frame_time, 0.0) {
+            let is_idle =
+                !cx.any_passes_dirty() && !cx.demo_time_repaint && !cx.is_time_repaint_due(frame_time, 0.0);
+            if is_idle || !cx.has_open_window() {
                 // This still binds our context while retirement work is pending.
                 cx.maintain_instance_retirements();
                 return;
@@ -478,8 +475,7 @@ impl X11Cx {
                     xlib_app.release_popup_grab(xid);
                 }
             }
-            opengl_windows[index].xlib_window.close_window();
-            opengl_windows.remove(index);
+            opengl_windows.remove(index).close(cx.os.opengl_cx.as_ref().unwrap());
         }
     }
 
@@ -537,7 +533,7 @@ impl X11Cx {
                         log_linux_backdrop_unsupported_once();
                     }
                     opengl_windows.push(opengl_window);
-                    window.is_created = true;
+                    cx.on_window_created(window_id);
                 }
                 CxOsOp::CreatePopupWindow {
                     window_id,
@@ -587,10 +583,9 @@ impl X11Cx {
                                     xlib_app.release_popup_grab(xid);
                                 }
                             }
-                            opengl_windows[index].xlib_window.close_window();
-                            opengl_windows.remove(index);
+                            opengl_windows.remove(index).close(cx.os.opengl_cx.as_ref().unwrap());
                         }
-                        if opengl_windows.len() == 0 {
+                        if opengl_windows.len() == 0 && cx.quit_on_last_window_closed {
                             ret = EventFlow::Exit
                         }
                     }

@@ -370,6 +370,12 @@ pub const BEAT_TIMEOUT_PRESENTED_MS: u32 = 33;
 /// timer's 8 ms so non-presenting work is paced exactly like before.
 pub const BEAT_TIMEOUT_IDLE_MS: u32 = 8;
 
+/// How often the signal poll runs while a window is open.
+pub const SIGNAL_POLL_MS: u32 = 8;
+/// How often it runs while none is. Signals wake the event loop by themselves then, so this is only
+/// for what doesn't, and the idle beat on macOS is just as slow.
+pub const SIGNAL_POLL_WINDOWLESS_MS: u32 = 200;
+
 #[derive(Clone)]
 pub enum Win32Timer {
     Free,
@@ -1085,9 +1091,11 @@ impl Win32App {
         }
     }
 
-    pub fn start_signal_poll(&mut self) {
+    /// Starts polling for signals every `interval_ms`, instead of at the interval it did so far.
+    pub fn start_signal_poll(&mut self, interval_ms: u32) {
+        self.stop_timer(0);
         let slot = self.get_free_timer_slot();
-        let win32_id = unsafe { SetTimer(None, 0, 8 as u32, Some(Self::timer_proc)) };
+        let win32_id = unsafe { SetTimer(None, 0, interval_ms, Some(Self::timer_proc)) };
         self.timers[slot] = Win32Timer::SignalPoll { win32_id: win32_id };
     }
 

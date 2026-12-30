@@ -1209,6 +1209,18 @@ impl Cx {
         self.platform_ops.push_back(CxOsOp::Quit);
     }
 
+    /// Sets whether the app quits when its last window closes, which it does unless you turn this off.
+    ///
+    /// An app that keeps running without a window (e.g., one with a tray icon) still gets signals,
+    /// actions, and timers, but no draw or next-frame events until it opens a window again.
+    /// [`WindowHandle::activate`](crate::window::WindowHandle::activate) does that, and [`Self::quit`] quits.
+    ///
+    /// You can change this at any time, even while handling the last window's [`Event::WindowClosed`].
+    /// Only Windows, macOS, X11, and Wayland use it.
+    pub fn set_quit_on_last_window_closed(&mut self, quit: bool) {
+        self.quit_on_last_window_closed = quit;
+    }
+
     pub fn request_quit(&mut self, reason: QuitReason) -> bool {
         let event = Event::QuitRequested(QuitRequestedEvent::new(reason));
         self.call_event_handler(&event);

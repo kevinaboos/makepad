@@ -708,7 +708,9 @@ impl Cx {
             .unwrap_or_else(|| with_macos_app(|app| app.time_now()));
         // Timer beats pass the refresh interval too, so a rate too fast to skip frames
         // goes every frame from its first paint.
-        self.compute_pass_repaint_order(&mut passes_todo, time_now, self.os.refresh_interval);
+        if self.has_open_window() {
+            self.compute_pass_repaint_order(&mut passes_todo, time_now, self.os.refresh_interval);
+        }
         // A beat with nothing to paint still services the backend's
         // retirement debt (the maintenance a paint used to carry): it never
         // dirties a pass, and its receipt lets the app's wake stop.
@@ -1165,9 +1167,11 @@ impl Cx {
                     } else {
                         None
                     };
+                    // Every wake brings its signals with it, so the clock is only there to paint windows.
+                    let has_window = self.has_open_window();
                     let mut needs_timer = false;
 
-                    if self.screenshot_requests.len() > 0 {
+                    if has_window && self.screenshot_requests.len() > 0 {
                         self.repaint_windows();
                         needs_timer = true;
                     }
@@ -1185,7 +1189,7 @@ impl Cx {
                         self.flush_app_active_change();
                         self.handle_media_signals();
                         self.handle_script_signals();
-                        needs_timer = true;
+                        needs_timer |= has_window;
                     }
                     if ui_signal {
                         self.call_event_handler(&Event::Signal);
@@ -1193,7 +1197,7 @@ impl Cx {
 
                     if SignalToUI::check_and_clear_action_signal() {
                         self.handle_action_receiver();
-                        needs_timer = true;
+                        needs_timer |= has_window;
                     }
                     self.poll_control_channel();
                     // A `--remote` request in flight (a queued command, a grab
@@ -1209,10 +1213,7 @@ impl Cx {
                     }
                     self.handle_actions();
 
-                    if self.any_passes_dirty()
-                        || self.need_redrawing()
-                        || !self.new_next_frames.is_empty()
-                        || self.demo_time_repaint
+                    if self.has_frame_work()
                         || self
                             .os
                             .video_players
@@ -1309,6 +1310,16 @@ impl Cx {
                 if let EventFlow::Exit = self.handle_platform_ops(metal_windows, metal_cx) {
                     self.call_event_handler(&Event::Shutdown);
                     return EventFlow::Exit;
+                }
+            }
+            MacosEvent::ReopenRequested => {
+                // If all windows are in the Dock instead, AppKit brings one back by itself.
+                if !self.has_open_window() {
+                    if let Some(window_id) = self.windows.first_window() {
+                        self.platform_ops.push_back(CxOsOp::CreateWindow(window_id));
+                        self.handle_platform_ops(metal_windows, metal_cx);
+                        self.ensure_timer0_started();
+                    }
                 }
             }
             MacosEvent::LaunchFinished { is_background } => {
@@ -1416,7 +1427,7 @@ impl Cx {
                 if let Some(index) = metal_windows.iter().position(|w| w.window_id == window_id) {
                     let metal_window = metal_windows.remove(index);
                     with_macos_app(|app| app.retire_cocoa_window(metal_window.cocoa_window));
-                    if metal_windows.len() == 0 {
+                    if metal_windows.len() == 0 && self.quit_on_last_window_closed {
                         if user_closed {
                             crate::remote::note_user_closed_last_window();
                         }
@@ -1553,7 +1564,8 @@ impl Cx {
                     }
                 }
 
-                let has_next_frames = self.new_next_frames.len() != 0;
+                let has_window = self.has_open_window();
+                let has_next_frames = has_window && self.new_next_frames.len() != 0;
                 // ONE `now` per beat for everything a redraw consumes: on a
                 // display-link beat it is the flip's TARGET timestamp
                 // (`LinkFire.time`), which until now only reached the pass
@@ -1577,12 +1589,11 @@ impl Cx {
                     with_macos_app(|app| app.frame_trace.next_frame(time_now));
                     self.call_next_frame_event(time_now);
                 }
-                let needs_redrawing = self.need_redrawing();
+                let needs_redrawing = has_window && self.need_redrawing();
                 if needs_redrawing {
                     self.call_draw_event(time_now);
                     self.mtl_compile_shaders(&metal_cx);
                 }
-                let has_dirty_passes = self.any_passes_dirty();
                 with_macos_app(|app| {
                     let now = app.time_now();
                     app.frame_trace.maybe_print(now);
@@ -1590,10 +1601,8 @@ impl Cx {
                 // Start timer if we have work
                 if has_next_frames
                     || needs_redrawing
-                    || has_dirty_passes
-                    || self.screenshot_requests.len() > 0
+                    || self.has_frame_work()
                     || self.os.keep_alive_counter > 0
-                    || self.demo_time_repaint
                     || has_video_players
                 {
                     self.os.timer0_idle_since = None;
@@ -1604,7 +1613,7 @@ impl Cx {
                 self.handle_repaint(metal_windows, metal_cx);
                 // A `time_fps` frame that got skipped is a dirty pass, not a due the timer wakes for,
                 // so we restart the paint clock rather than leave it to the 0.2 s heartbeat.
-                if !self.os.timer0_armed && self.any_passes_dirty() {
+                if !self.os.timer0_armed && has_window && self.any_passes_dirty() {
                     self.os.timer0_idle_since = None;
                     self.ensure_timer0_started();
                 }
@@ -1781,13 +1790,7 @@ impl Cx {
             // every input event lands here, that was a full frame of 100%
             // CPU per mouse move for as long as the clock stayed armed.
             EventFlow::Wait
-        } else if self.any_passes_dirty()
-            || self.need_redrawing()
-            || self.new_next_frames.len() != 0
-            || self.os.keep_alive_counter > 0
-            || self.screenshot_requests.len() > 0
-            || self.demo_time_repaint
-        {
+        } else if self.has_frame_work() || self.os.keep_alive_counter > 0 {
             // Work pending but no clock to deliver it: poll until the 0.2 s
             // heartbeat re-arms the beat.
             EventFlow::Poll
@@ -1895,7 +1898,7 @@ impl Cx {
                     set_metal_layer_background_color(metal_window.ca_layer, layer_alpha);
                     window.window_geom = metal_window.window_geom.clone();
                     metal_windows.push(metal_window);
-                    window.is_created = true;
+                    self.on_window_created(window_id);
                 }
                 CxOsOp::CreatePopupWindow {
                     window_id,

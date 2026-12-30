@@ -82,11 +82,41 @@ impl Cx {
         false
     }
 
+    /// Whether any window is open, including popups.
+    ///
+    /// While none is, desktop event loops keep redraws and next frames queued for the next window,
+    /// since nothing could show them and nothing would pace a loop that polls for them.
+    #[allow(dead_code)]
+    pub(crate) fn has_open_window(&self) -> bool {
+        self.windows.id_iter().any(|window_id| self.windows[window_id].is_created)
+    }
+
+    /// Whether a desktop event loop has something to do in its next frame.
+    #[allow(dead_code)]
+    pub(crate) fn has_frame_work(&self) -> bool {
+        self.has_open_window()
+            && (self.any_passes_dirty()
+                || self.need_redrawing()
+                || !self.new_next_frames.is_empty()
+                || !self.screenshot_requests.is_empty()
+                || self.demo_time_repaint)
+    }
+
+    /// Desktop backends call this once they've opened a window.
+    #[allow(dead_code)]
+    pub(crate) fn on_window_created(&mut self, window_id: crate::window::WindowId) {
+        // Nothing was drawn while no window was open, so all of it can be outdated.
+        if !self.has_open_window() {
+            self.redraw_all();
+        }
+        self.windows[window_id].is_created = true;
+    }
+
     /// When the soonest `time_fps` frame is due, in the clock the backend gives
     /// `compute_pass_repaint_order`, for a loop that paints as soon as it wakes.
     #[allow(dead_code)]
     pub(crate) fn time_repaint_at(&self) -> Option<f64> {
-        self.time_fps_clock.next_due.filter(|at| at.is_finite())
+        self.time_fps_clock.next_due.filter(|at| at.is_finite() && self.has_open_window())
     }
 
     /// When a loop that paints on display ticks should ask for the tick the next `time_fps` frame lands on.
