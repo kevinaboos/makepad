@@ -292,7 +292,8 @@ fn write_log_record(
                 column_start + 1,
                 message
             );
-            unsafe { NSLog(str_to_nsstring(&msg)) };
+            // The message itself can't be the format string, since it can contain `%`.
+            unsafe { NSLog(str_to_nsstring("%@"), str_to_nsstring(&msg)) };
         }
         #[cfg(target_env = "ohos")]
         {

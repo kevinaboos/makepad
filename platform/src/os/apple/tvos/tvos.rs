@@ -38,7 +38,7 @@ pub(crate) fn wake_ui_event_loop() {
 
 impl Cx {
     pub fn trace(val: &str) {
-        unsafe { NSLog(str_to_nsstring(val)) };
+        unsafe { NSLog(str_to_nsstring("%@"), str_to_nsstring(val)) };
     }
 
     pub fn event_loop(cx: Rc<RefCell<Cx>>) {
