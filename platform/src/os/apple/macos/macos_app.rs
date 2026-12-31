@@ -138,6 +138,25 @@ pub fn focus_allowed() -> bool {
     })
 }
 
+/// Activates the app if none of its windows is on screen, right before one of them shows.
+///
+/// If the app was never active since its launch, e.g., because it started at login, macOS 27 only
+/// follows this before the window shows, and `MacosWindow::activate` only after that.
+pub fn activate_before_window_shows() {
+    let is_window_on_screen = with_macos_app(|app| {
+        app.cocoa_windows.iter().any(|(window, _)| unsafe {
+            let is_visible: bool = msg_send![*window, isVisible];
+            is_visible
+        })
+    });
+    if !is_window_on_screen && focus_allowed() && std::env::var_os("MAKEPAD_HIDE_WINDOWS").is_none() {
+        unsafe {
+            let ns_app: ObjcId = msg_send![class!(NSApplication), sharedApplication];
+            let () = msg_send![ns_app, activateIgnoringOtherApps: YES];
+        }
+    }
+}
+
 /// Activate one Cocoa window without holding the global `MacosApp` RefCell
 /// borrow across AppKit calls (which can synchronously re-enter delegates).
 /// A no-focus process (see [`focus_allowed`]) never activates: bridge

@@ -28,8 +28,9 @@ use {
                 apple_webview::MacosSystemBrowser,
                 macos::{
                     macos_app::{
-                        activate_cocoa_window_on_pointer_down, init_macos_app_global,
-                        set_native_appearance, try_with_macos_app, with_macos_app, MacosApp,
+                        activate_before_window_shows, activate_cocoa_window_on_pointer_down,
+                        init_macos_app_global, set_native_appearance, try_with_macos_app,
+                        with_macos_app, MacosApp,
                     },
                     macos_event::MacosEvent,
                     macos_ime::MacosImeText,
@@ -80,6 +81,10 @@ const POINTER_CAPTURE_TIMER_ID: u64 = u64::MAX;
 
 /// A one-shot that runs the next `time_fps` frame's beat while the paint clock is stopped.
 const TIME_FPS_TIMER_ID: u64 = u64::MAX - 2;
+
+/// How long the display link has to be silent until the 0.2 s heartbeat takes over. AppKit may
+/// slow the link down to roughly 12 Hz.
+const LINK_SILENCE_TIMEOUT: Duration = Duration::from_millis(100);
 
 fn fastest_display_interval() -> f64 {
     unsafe {
@@ -1039,6 +1044,9 @@ impl Cx {
         if !self.os.timer0_armed {
             with_macos_app(|app| app.stop_timer(0));
             if want_link && with_macos_app(|app| app.ensure_display_link()) {
+                // The link doesn't fire while the app is hidden, so the heartbeat goes on next to it.
+                // Otherwise, the UI thread would freeze until the app shows again.
+                with_macos_app(|app| app.start_timer(0, 0.2, true));
                 self.os.timer0_armed = true;
                 self.os.timer0_idle_since = None;
                 return;
@@ -1143,6 +1151,13 @@ impl Cx {
                 }
                 if te.timer_id == TIME_FPS_TIMER_ID {
                     self.os.time_fps_wake = None;
+                }
+                let is_heartbeat = te.timer_id == 0 && self.os.link_scope.is_none();
+                if is_heartbeat
+                    && self.os.timer0_armed
+                    && self.os.last_link_beat.is_some_and(|beat| beat.elapsed() < LINK_SILENCE_TIMEOUT)
+                {
+                    return EventFlow::Wait;
                 }
                 if te.timer_id == 0 || te.timer_id == POINTER_CAPTURE_TIMER_ID || te.timer_id == TIME_FPS_TIMER_ID {
                     // Catch paint-clock stalls in the
@@ -1434,6 +1449,10 @@ impl Cx {
                         self.call_event_handler(&Event::Shutdown);
                         return EventFlow::Exit;
                     }
+                    if metal_windows.is_empty() {
+                        // No other window can get the focus, so we don't wait for the heartbeat.
+                        self.flush_app_active_change();
+                    }
                 }
             }
             MacosEvent::LinkFire {
@@ -1451,6 +1470,7 @@ impl Cx {
                     self.os.refresh_interval = period;
                 }
                 let flow = if primary {
+                    self.os.last_link_beat = Some(Instant::now());
                     // The primary link drives the WHOLE beat — identical to
                     // the timer-0 path (signals, actions, next-frames, then
                     // paint), just clocked by the flip.
@@ -1876,6 +1896,12 @@ impl Cx {
         while let Some(op) = self.platform_ops.pop_front() {
             match op {
                 CxOsOp::CreateWindow(window_id) => {
+                    let is_activation_queued = self.platform_ops.iter().any(|op| {
+                        matches!(op, CxOsOp::ActivateWindow { window_id: id, .. } if *id == window_id)
+                    });
+                    if is_activation_queued {
+                        activate_before_window_shows();
+                    }
                     let window = &mut self.windows[window_id];
                     let (create_position, create_inner_size) = window.create_geom();
                     let mut metal_window = MetalWindow::new(
@@ -2748,6 +2774,8 @@ pub struct CxOs {
     remote_present_waiting: Option<(WindowId, Instant)>,
     /// Start time of the current idle stretch while timer0 is armed.
     pub(crate) timer0_idle_since: Option<f64>,
+    /// When the display link last ran a beat.
+    pub(crate) last_link_beat: Option<Instant>,
     /// How far apart the display's flips are, from the fastest screen till the link measures them.
     pub(crate) refresh_interval: f64,
     /// When the `time_fps` one-shot will fire, if it's set.

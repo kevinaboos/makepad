@@ -14,8 +14,8 @@ use {
             apple::apple_util::str_to_nsstring,
             macos::{
                 macos_app::{
-                    activate_cocoa_window_on_pointer_down, focus_allowed, get_macos_class_global,
-                    with_macos_app, MacosApp,
+                    activate_before_window_shows, activate_cocoa_window_on_pointer_down,
+                    focus_allowed, get_macos_class_global, with_macos_app, MacosApp,
                 },
                 macos_event::MacosEvent,
                 macos_ime::MacosImeText,
@@ -653,6 +653,9 @@ impl MacosWindow {
         if !focus_allowed() || std::env::var_os("MAKEPAD_HIDE_WINDOWS").is_some() {
             return;
         }
+        if !self.is_nonactivating_panel() {
+            activate_before_window_shows();
+        }
         unsafe {
             let ns_app: ObjcId = msg_send![class!(NSApplication), sharedApplication];
             let is_hidden: bool = msg_send![ns_app, isHidden];
@@ -667,8 +670,14 @@ impl MacosWindow {
             if self.is_nonactivating_panel() {
                 return;
             }
-            // macOS 14's `activate` does nothing for a window we just created, e.g., from a menu bar icon.
-            let () = msg_send![ns_app, activateIgnoringOtherApps: YES];
+            // `NSApplication`'s own `activate` and `activateIgnoringOtherApps:` do nothing here
+            // if the app was never active since its launch.
+            let current_app: ObjcId =
+                msg_send![class!(NSRunningApplication), currentApplication];
+            let _: BOOL = msg_send![
+                current_app,
+                activateWithOptions: NSApplicationActivationOptions::NSApplicationActivateIgnoringOtherApps
+            ];
         }
     }
 
