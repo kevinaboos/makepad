@@ -1,5 +1,5 @@
 use {
-    crate::{area::Area, event::finger::KeyModifiers},
+    crate::{area::Area, event::finger::KeyModifiers, window::WindowId},
     std::cell::RefCell,
     std::rc::Rc,
 };
@@ -17,6 +17,9 @@ pub struct CxKeyboard {
     pub(crate) is_key_focus_from_user: bool,
     pub(crate) is_prev_key_focus_from_user: bool,
     pub(crate) is_next_key_focus_from_user: bool,
+    /// The key focus that each window had when it lost focus, and whether the user gave it, to restore later.
+    /// It's kept here so that it follows redraws like `key_focus` does, see [`Self::update_area`].
+    pub(crate) parked_key_focus: Vec<(WindowId, Area, bool)>,
     #[allow(dead_code)]
     pub(crate) keys_down: Vec<KeyEvent>,
     pub(crate) text_ime_dismissed: bool,
@@ -84,7 +87,32 @@ impl CxKeyboard {
         self.text_ime_dismissed = false;
     }
 
+    /// Takes the key focus away as `window` loses focus, and keeps it for [`Self::unpark_key_focus`].
+    pub fn park_key_focus(&mut self, window: WindowId) {
+        // If we're told twice, there's nothing new to keep, unless something took the key focus since.
+        if self.next_key_focus.is_empty() && self.parked_key_focus.iter().any(|(id, ..)| *id == window) {
+            return;
+        }
+        self.parked_key_focus.retain(|(id, ..)| *id != window);
+        self.parked_key_focus.push((window, self.key_focus, self.is_key_focus_from_user));
+        self.set_key_focus(Area::Empty);
+    }
+
+    /// Gives the key focus back that `window` had when it lost focus.
+    pub fn unpark_key_focus(&mut self, window: WindowId) {
+        if let Some(index) = self.parked_key_focus.iter().position(|(id, ..)| *id == window) {
+            let (_, area, is_from_user) = self.parked_key_focus.remove(index);
+            self.set_key_focus(area);
+            self.is_next_key_focus_from_user = is_from_user;
+        }
+    }
+
     pub(crate) fn update_area(&mut self, old_area: Area, new_area: Area) {
+        for (_, parked, _) in &mut self.parked_key_focus {
+            if *parked == old_area {
+                *parked = new_area
+            }
+        }
         if self.key_focus == old_area {
             self.key_focus = new_area
         }

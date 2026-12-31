@@ -2187,6 +2187,16 @@ impl Cx {
         self.keyboard.has_key_focus_from_user(focus_area)
     }
 
+    /// Takes the key focus away as `window` loses focus, and keeps it for [`Self::unpark_key_focus`].
+    pub fn park_key_focus(&mut self, window: WindowId) {
+        self.keyboard.park_key_focus(window);
+    }
+
+    /// Gives the key focus back that `window` had when it lost focus.
+    pub fn unpark_key_focus(&mut self, window: WindowId) {
+        self.keyboard.unpark_key_focus(window);
+    }
+
     pub fn key_focus(&self) -> Area {
         self.keyboard.key_focus()
     }
