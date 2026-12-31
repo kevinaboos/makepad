@@ -739,8 +739,9 @@ impl WindowHandle {
             if !is_create_queued {
                 cx.platform_ops.push_back(CxOsOp::CreateWindow(window_id));
             }
-            // A new window shows with focus, but stricter desktops only let it take focus with the token.
-            if activation_token.is_none() {
+            // A new window shows with focus, but stricter desktops only let it take focus with the token,
+            // and Windows may open it behind other apps' windows unless we ask.
+            if activation_token.is_none() && !cfg!(target_os = "windows") {
                 return;
             }
         }
