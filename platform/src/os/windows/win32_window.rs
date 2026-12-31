@@ -191,6 +191,13 @@ unsafe fn SetForegroundWindow(hwnd: HWND) -> windows_core::BOOL {
     unsafe { SetForegroundWindow(hwnd) }
 }
 
+// Nor is this one.
+#[inline]
+unsafe fn RevokeDragDrop(hwnd: HWND) -> windows_core::HRESULT {
+    windows_core::link!("ole32.dll" "system" fn RevokeDragDrop(hwnd : HWND) -> windows_core::HRESULT);
+    unsafe { RevokeDragDrop(hwnd) }
+}
+
 /*
 // Copied from Microsoft so it refers to the right IDropTarget
 #[allow(non_snake_case)]
@@ -1282,6 +1289,10 @@ impl Win32Window {
                 }
             }
             WM_DESTROY => {
+                if !window.is_popup {
+                    // Windows would keep the drop target from `new` forever.
+                    let _ = RevokeDragDrop(hwnd);
+                }
                 // window actively destroyed
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 window.do_callback(Win32Event::WindowClosed(WindowClosedEvent {
