@@ -1564,14 +1564,13 @@ pub unsafe extern "C" fn Java_dev_makepad_android_MakepadNative_onImeEditorActio
     });
 }
 
+/// Reads a Java string's UTF-16, since JNI's "modified UTF-8" isn't valid UTF-8 if the string has a NUL
+/// or half of a surrogate pair. Such a half becomes U+FFFD, so offsets into the string still fit.
 unsafe fn jstring_to_string(env: *mut jni_sys::JNIEnv, java_string: jni_sys::jstring) -> String {
-    let chars = (**env).GetStringUTFChars.unwrap()(env, java_string, std::ptr::null_mut());
-    let rust_string = std::ffi::CStr::from_ptr(chars)
-        .to_str()
-        .unwrap()
-        .to_string();
-    (**env).ReleaseStringUTFChars.unwrap()(env, java_string, chars);
-    rust_string
+    let length = (**env).GetStringLength.unwrap()(env, java_string);
+    let mut utf16: Vec<jni_sys::jchar> = vec![0; length as usize];
+    (**env).GetStringRegion.unwrap()(env, java_string, 0, length, utf16.as_mut_ptr());
+    String::from_utf16_lossy(&utf16)
 }
 
 unsafe fn java_string_array_to_vec(
@@ -1725,8 +1724,7 @@ pub unsafe fn to_java_set_frame_rate_boost(boost: bool) {
 
 pub unsafe fn to_java_copy_to_clipboard(content: String) {
     let env = attach_jni_env();
-    let content = CString::new(content.clone()).unwrap();
-    let content = ((**env).NewStringUTF.unwrap())(env, content.as_ptr());
+    let content = new_java_string(env, &content);
     ndk_utils::call_void_method!(
         env,
         get_activity(),
@@ -1734,6 +1732,7 @@ pub unsafe fn to_java_copy_to_clipboard(content: String) {
         "(Ljava/lang/String;)V",
         content
     );
+    (**env).DeleteLocalRef.unwrap()(env, content);
 }
 
 pub unsafe fn to_java_paste_from_clipboard() -> String {
@@ -2458,12 +2457,10 @@ pub unsafe fn to_java_open_file_dialog(
     (**env).DeleteLocalRef.unwrap()(env, mime_jstr);
 }
 
+/// Makes a Java string from UTF-16, which can hold any text. `NewStringUTF` takes a C string, which can't hold a NUL.
 unsafe fn new_java_string(env: *mut jni_sys::JNIEnv, value: &str) -> jni_sys::jstring {
-    // An interior NUL cannot reach Java through the modified-UTF8 API at
-    // all; an empty string is the harmless reading of a filename or MIME
-    // type that malformed.
-    let value = CString::new(value).unwrap_or_default();
-    ((**env).NewStringUTF.unwrap())(env, value.as_ptr())
+    let utf16: Vec<jni_sys::jchar> = value.encode_utf16().collect();
+    ((**env).NewString.unwrap())(env, utf16.as_ptr(), utf16.len() as jni_sys::jsize)
 }
 
 unsafe fn new_java_string_array(
@@ -2592,8 +2589,7 @@ pub unsafe fn to_java_update_ime_text_state(
     composing_end: i32,
 ) {
     let env = attach_jni_env();
-    let text_cstr = CString::new(full_text).unwrap();
-    let text_jstr = ((**env).NewStringUTF.unwrap())(env, text_cstr.as_ptr());
+    let text_jstr = new_java_string(env, full_text);
 
     ndk_utils::call_void_method!(
         env,
