@@ -992,7 +992,10 @@ impl Cx {
                         (gl.glBindBuffer)(gl_sys::ELEMENT_ARRAY_BUFFER, vao.geom_ib.unwrap());
                         (gl.glBindVertexArray)(0);
                         (gl.glBindBuffer)(gl_sys::ARRAY_BUFFER, 0);
-                        (gl.glBindBuffer)(gl_sys::ELEMENT_ARRAY_BUFFER, 0);
+                        // Desktop core contexts have no index buffer without a vertex array.
+                        if !gl.is_desktop {
+                            (gl.glBindBuffer)(gl_sys::ELEMENT_ARRAY_BUFFER, 0);
+                        }
                     }
                     if trace_draw {
                         crate::trace!(
@@ -1116,7 +1119,7 @@ impl Cx {
                             let texture_id = texture.texture_id();
                             let cxtexture = &mut self.textures[texture_id];
                             let bind_target = match cxtexture.format {
-                                TextureFormat::VideoExternal => gl_sys::TEXTURE_EXTERNAL_OES,
+                                TextureFormat::VideoExternal => gl.external_texture_target(),
                                 TextureFormat::VecCubeBGRAu8_32 { .. }
                                 | TextureFormat::RenderCubeBGRAu8 { .. } => {
                                     gl_sys::TEXTURE_CUBE_MAP
@@ -1781,6 +1784,11 @@ impl GlShader {
 
     pub(crate) fn supports_parallel_compile(gl: &LibGl) -> bool {
         *gl.parallel_compile.get_or_init(|| {
+            // Desktop core contexts answer this with an error instead of a list, and the
+            // drivers that need one are too old for this extension anyway.
+            if gl.is_desktop {
+                return false;
+            }
             let supported = get_gl_string(gl, gl_sys::EXTENSIONS)
                 .split_whitespace()
                 .any(|ext| {
@@ -2644,6 +2652,9 @@ impl CxOsDrawShader {
         // without `#extension GL_OES_EGL_image_external_essl3` they panic on Adreno ES 3.2.
         // Real Android devices expose OES external textures for SurfaceTexture/MediaCodec.
         let listed_external = *gl.oes_external_listed.get_or_init(|| {
+            if gl.is_desktop {
+                return false;
+            }
             get_gl_string(gl, gl_sys::EXTENSIONS)
                 .split_whitespace()
                 .any(|ext| {
@@ -2663,7 +2674,7 @@ impl CxOsDrawShader {
         // OES entirely for GLES2 `texture2D(samplerExternalOES)`; that does not apply
         // here, but VideoExternal shaders still need the extension when they declare
         // `samplerExternalOES`.
-        let oes_ok = is_external_texture_supported && !is_emulator;
+        let oes_ok = is_external_texture_supported && !is_emulator && !gl.is_desktop;
         let oes_prelude = |src: &str| -> (&'static str, &'static str) {
             let needs = src.contains("samplerExternalOES") || src.contains("sample2dOES");
             if !needs {
@@ -2677,7 +2688,7 @@ impl CxOsDrawShader {
                     "#define sample2dOES(sampler, pos) (texture((sampler), vec2((pos).x, (pos).y)))\n",
                 )
             } else {
-                // Emulator / missing OES: keep Video shaders compiling as sampler2D.
+                // Emulator / desktop GL / missing OES: keep Video shaders compiling as sampler2D.
                 (
                     "#define samplerExternalOES sampler2D\n",
                     "#define sample2dOES(sampler, pos) (texture((sampler), vec2((pos).x, (pos).y)))\n",
@@ -2693,7 +2704,8 @@ impl CxOsDrawShader {
         let (tex_ext_import_vx, tex_ext_sampler_vx) = oes_prelude(in_vertex);
         let (tex_ext_import_px, tex_ext_sampler_px) = oes_prelude(in_pixel);
 
-        // Currently, these shaders are only compatible with `#version 100` through `#version 300 es`.
+        // Currently, these shaders are only compatible with `#version 100` through `#version 300 es`,
+        // and with the `#version 330` of desktop OpenGL (see `desktop_prelude` below).
         // Version 310 and later have removed/deprecated some features that we currently use:
         // * error C7616: global function texture2D is removed after version 310
         // * error C1121: transpose: function (builtin) redefinition/overload not allowed
@@ -2753,24 +2765,51 @@ impl CxOsDrawShader {
             precision highp samplerCube;
             ";
 
+        // Desktop GLSL 3.30 only knows precision for int and float, and has no `unpackHalf2x16`.
+        // A driver may still know that name, so the replacement goes by another one.
+        let desktop_prelude = "
+            float _mp_unpack_half(uint h){
+                uint sign_bit = (h & 0x8000u) << 16u;
+                uint exponent = (h >> 10u) & 31u;
+                uint mantissa = h & 1023u;
+                if (exponent == 0u) {
+                    return (sign_bit == 0u ? 1.0 : -1.0) * float(mantissa) / 16777216.0;
+                }
+                exponent += exponent == 31u ? 224u : 112u;
+                return uintBitsToFloat(sign_bit | (exponent << 23u) | (mantissa << 13u));
+            }
+            vec2 _mp_unpack_halves(uint v){
+                return vec2(_mp_unpack_half(v & 0xffffu), _mp_unpack_half(v >> 16u));
+            }
+            #define unpackHalf2x16 _mp_unpack_halves
+            ";
+        let (window_version, window_prelude, derivatives_import) = if gl.is_desktop {
+            ("#version 330", desktop_prelude, "")
+        } else {
+            (
+                "#version 300 es",
+                sampler_precision,
+                "#extension GL_OES_standard_derivatives : enable\n",
+            )
+        };
+
         // `#extension` must come immediately after `#version` (before `#define`).
         let vertex_window = format!(
-            "#version 300 es
+            "{window_version}
             {tex_ext_import_vw}#define VIEW_ID 0
             precision highp float;
             precision highp int;
-            {sampler_precision}
+            {window_prelude}
             {sampler_helpers}
             {tex_ext_sampler_vw}
             {in_vertex_window}\0",
         );
         let pixel_window = format!(
-            "#version 300 es
-            {tex_ext_import_pw}#extension GL_OES_standard_derivatives : enable
-            #define VIEW_ID 0
+            "{window_version}
+            {tex_ext_import_pw}{derivatives_import}#define VIEW_ID 0
             precision highp float;
             precision highp int;
-            {sampler_precision}
+            {window_prelude}
             {sampler_helpers}
             {tex_ext_sampler_pw}
             {in_pixel_window}
@@ -3156,7 +3195,7 @@ impl CxTexture {
                     (gl.glTexImage2D)(
                         *target,
                         0,
-                        gl_sys::BGRA as i32,
+                        gl.bgra_internal_format() as i32,
                         *width as i32,
                         *height as i32,
                         0,
@@ -3234,7 +3273,7 @@ impl CxTexture {
                 } => (
                     *width,
                     *height,
-                    gl_sys::BGRA,
+                    gl.bgra_internal_format(),
                     gl_sys::BGRA,
                     gl_sys::UNSIGNED_BYTE,
                     data.as_ref().unwrap().as_ptr() as *const std::ffi::c_void,
@@ -3251,7 +3290,7 @@ impl CxTexture {
                 } => (
                     *width,
                     *height,
-                    gl_sys::BGRA,
+                    gl.bgra_internal_format(),
                     gl_sys::BGRA,
                     gl_sys::UNSIGNED_BYTE,
                     data.as_ref().unwrap().as_ptr() as *const std::ffi::c_void,
@@ -3587,7 +3626,7 @@ impl CxTexture {
                 // Prefer EXTERNAL_OES so NV12 plane zero-copy works; RGBA upload paths
                 // should use non-VideoExternal formats or I420.
                 let target = match self.format {
-                    TextureFormat::VideoExternal => gl_sys::TEXTURE_EXTERNAL_OES,
+                    TextureFormat::VideoExternal => gl.external_texture_target(),
                     _ => gl_sys::TEXTURE_2D,
                 };
                 (gl.glBindTexture)(target, self.os.gl_texture.unwrap());
@@ -3664,12 +3703,15 @@ impl CxTexture {
                             gl_sys::CLAMP_TO_EDGE as i32,
                         );
                     }
-                    let data_type = match &alloc.pixel {
-                        TexturePixel::BGRAu8 => gl_sys::UNSIGNED_BYTE,
-                        TexturePixel::RGBAf16 => gl_sys::HALF_FLOAT,
-                        TexturePixel::RGBAf32 => gl_sys::FLOAT,
+                    let (data_type, sized_format) = match &alloc.pixel {
+                        TexturePixel::BGRAu8 => (gl_sys::UNSIGNED_BYTE, gl_sys::RGBA8),
+                        TexturePixel::RGBAf16 => (gl_sys::HALF_FLOAT, gl_sys::RGBA16F),
+                        TexturePixel::RGBAf32 => (gl_sys::FLOAT, gl_sys::RGBA32F),
                         _ => unreachable!(),
                     };
+                    // Desktop OpenGL doesn't look at the data type, so there a plain RGBA texture
+                    // would only get 8 bits per channel.
+                    let internal_format = if gl.is_desktop { sized_format } else { gl_sys::RGBA };
                     if is_cube {
                         for target in [
                             gl_sys::TEXTURE_CUBE_MAP_POSITIVE_X,
@@ -3682,7 +3724,7 @@ impl CxTexture {
                             (gl.glTexImage2D)(
                                 target,
                                 0,
-                                gl_sys::RGBA as i32,
+                                internal_format as i32,
                                 width as i32,
                                 height as i32,
                                 0,
@@ -3695,7 +3737,7 @@ impl CxTexture {
                         (gl.glTexImage2D)(
                             gl_sys::TEXTURE_2D,
                             0,
-                            gl_sys::RGBA as i32,
+                            internal_format as i32,
                             width as i32,
                             height as i32,
                             0,
@@ -4080,15 +4122,22 @@ impl OpenglBuffer {
         if self.gl_buffer.is_none() {
             self.alloc_gl_buffer(gl);
         }
+        // Desktop core contexts have no index buffer without a vertex array, but they take the
+        // upload through any other target.
+        let target = if gl.is_desktop {
+            gl_sys::COPY_WRITE_BUFFER
+        } else {
+            gl_sys::ELEMENT_ARRAY_BUFFER
+        };
         unsafe {
-            (gl.glBindBuffer)(gl_sys::ELEMENT_ARRAY_BUFFER, self.gl_buffer.unwrap());
+            (gl.glBindBuffer)(target, self.gl_buffer.unwrap());
             (gl.glBufferData)(
-                gl_sys::ELEMENT_ARRAY_BUFFER,
+                target,
                 data.len() as gl_sys::GLsizeiptr,
                 data.as_ptr() as *const _,
                 gl_sys::STATIC_DRAW,
             );
-            (gl.glBindBuffer)(gl_sys::ELEMENT_ARRAY_BUFFER, 0);
+            (gl.glBindBuffer)(target, 0);
         }
     }
 
@@ -4111,6 +4160,7 @@ pub struct EglRenderBridge {
         *mut std::ffi::c_void,
         *mut std::ffi::c_void,
     ) -> u32,
+    gl_api: crate::gl_render_bridge::GlApi,
 }
 
 impl EglRenderBridge {
@@ -4127,6 +4177,7 @@ impl EglRenderBridge {
             *mut std::ffi::c_void,
             *mut std::ffi::c_void,
         ) -> u32,
+        gl_api: crate::gl_render_bridge::GlApi,
     ) -> Self {
         Self {
             egl_display,
@@ -4134,6 +4185,7 @@ impl EglRenderBridge {
             egl_context,
             egl_get_proc_address,
             egl_make_current,
+            gl_api,
         }
     }
 
@@ -4154,7 +4206,7 @@ impl EglRenderBridge {
     }
 
     pub fn gl_api(&self) -> crate::gl_render_bridge::GlApi {
-        crate::gl_render_bridge::GlApi::GLES
+        self.gl_api
     }
 
     pub fn egl_display(&self) -> *mut std::ffi::c_void {

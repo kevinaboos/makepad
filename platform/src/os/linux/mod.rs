@@ -38,7 +38,7 @@ pub mod openxr_sys;
 #[cfg(target_env = "ohos")]
 pub mod open_harmony;
 
-#[cfg(all(use_vulkan, target_os = "linux"))]
+#[cfg(all(target_os = "linux", any(use_vulkan, not(any(linux_direct, target_env = "ohos")))))]
 pub(crate) mod gpu_preference;
 pub mod egl_sys;
 #[macro_use]

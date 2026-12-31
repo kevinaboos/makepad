@@ -254,6 +254,7 @@ type PFNEGLSURFACEATTRIB = ::std::option::Option<
     ) -> EGLBoolean,
 >;
 
+#[derive(Default)]
 pub struct LibEgl {
     pub eglPresentationTimeANDROID: PFNEGLPRESENTATIONTIMEANDROID,
     pub eglBindAPI: PFNEGLBINDAPIPROC,
@@ -294,8 +295,6 @@ pub struct LibEgl {
 
     // HACK(eddyb) this is actually an OpenGL extension function.
     pub glEGLImageTargetTexture2DOES: PFNGLEGLIMAGETARGETTEXTURE2DOESPROC,
-
-    _keep_module_alive: ModuleLoader,
 }
 
 use std::ffi::CStr;
@@ -333,7 +332,7 @@ impl LibEgl {
             };
         }
 
-        Some(LibEgl {
+        let libegl = LibEgl {
             eglPresentationTimeANDROID: module.get_symbol("eglPresentationTimeANDROID").ok(),
             eglBindAPI: module.get_symbol("eglBindAPI").ok(),
             eglChooseConfig: module.get_symbol("eglChooseConfig").ok(),
@@ -372,9 +371,10 @@ impl LibEgl {
             eglGetPlatformDisplayEXT: get_ext_fn!("eglGetPlatformDisplayEXT"),
 
             glEGLImageTargetTexture2DOES: get_ext_fn!("glEGLImageTargetTexture2DOES"),
-
-            _keep_module_alive: module,
-        })
+        };
+        // GL drivers leave hooks behind in Xlib and in our threads, so we never unload one.
+        std::mem::forget(module);
+        Some(libegl)
     }
 }
 

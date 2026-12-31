@@ -57,6 +57,7 @@ pub const ELEMENT_ARRAY_BUFFER: GLenum = 0x8893;
 pub const TEXTURE0: GLenum = 0x84C0;
 pub const TEXTURE_2D: GLenum = 0x0DE1;
 pub const TEXTURE_CUBE_MAP: GLenum = 0x8513;
+pub const TEXTURE_CUBE_MAP_SEAMLESS: GLenum = 0x884F;
 pub const TEXTURE_CUBE_MAP_POSITIVE_X: GLenum = 0x8515;
 pub const TEXTURE_CUBE_MAP_NEGATIVE_X: GLenum = 0x8516;
 pub const TEXTURE_CUBE_MAP_POSITIVE_Y: GLenum = 0x8517;
@@ -104,6 +105,8 @@ pub const TEXTURE_BORDER_COLOR: GLenum = 0x1004;
 pub const DEBUG_OUTPUT: GLenum = 0x92E0;
 
 pub const RGBA: GLenum = 0x1908;
+pub const RGBA8: GLenum = 0x8058;
+pub const RGBA16F: GLenum = 0x881A;
 pub const RGBA32F: GLenum = 0x8814;
 pub const BGRA: GLenum = 0x80E1;
 pub const RED: GLenum = 0x1903;
@@ -512,6 +515,8 @@ pub struct LibGl {
     pub glFramebufferTextureMultiviewOVR: Option<TglFramebufferTextureMultiviewOVR>,
     pub glFramebufferTextureMultisampleMultiviewOVR:
         Option<TglFramebufferTextureMultisampleMultiviewOVR>,
+    /// Whether this is a desktop OpenGL 3.3 core context instead of an OpenGL ES one.
+    pub(crate) is_desktop: bool,
     // Extension checks we only need to run once per context.
     pub(crate) parallel_compile: std::sync::OnceLock<bool>,
     pub(crate) oes_external_listed: std::sync::OnceLock<bool>,
@@ -538,6 +543,18 @@ macro_rules! load {
 }
 
 impl LibGl {
+    /// How to store a texture that we upload as BGRA, which desktop OpenGL only takes as an
+    /// upload format.
+    pub(crate) fn bgra_internal_format(&self) -> GLenum {
+        if self.is_desktop { self::RGBA8 } else { self::BGRA }
+    }
+
+    /// Where to bind a `TextureFormat::VideoExternal`. Desktop OpenGL has no external textures,
+    /// so it's a regular one there.
+    pub(crate) fn external_texture_target(&self) -> GLenum {
+        if self.is_desktop { self::TEXTURE_2D } else { self::TEXTURE_EXTERNAL_OES }
+    }
+
     pub fn enable_debugging(&self) {
         unsafe { (self.glEnable)(self::DEBUG_OUTPUT) };
 
@@ -865,6 +882,7 @@ impl LibGl {
                 "glFramebufferTextureMultisampleMultiviewOVR"
             )
             .ok(),
+            is_desktop: false,
             parallel_compile: Default::default(),
             oes_external_listed: Default::default(),
             #[cfg(not(ohos_sim))]

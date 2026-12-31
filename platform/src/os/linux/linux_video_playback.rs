@@ -549,12 +549,17 @@ impl GStreamerVideoPlayer {
         // probes — failed zero-copy caps force a full pipeline rebuild and re-fetch.
         let prefer_system_memory = source.is_adaptive_manifest();
         let can_share_egl = opengl_cx.is_some();
-        let caps_profile = VideoCapsProfile::initial(
-            audio_only,
-            gst,
-            can_share_egl,
-            prefer_system_memory,
-        );
+        let caps_profile = if opengl_cx.is_some_and(|cx| cx.libgl.is_desktop) {
+            // GLX has no EGL images or contexts, which every zero-copy way needs.
+            VideoCapsProfile::SystemI420
+        } else {
+            VideoCapsProfile::initial(
+                audio_only,
+                gst,
+                can_share_egl,
+                prefer_system_memory,
+            )
+        };
         crate::log!(
             "VIDEO: starting caps profile {:?} uri={}",
             caps_profile,
