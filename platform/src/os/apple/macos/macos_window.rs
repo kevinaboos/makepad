@@ -76,6 +76,8 @@ pub struct MacosWindow {
     /// but no longer forwards those callbacks into `Cx`.
     retired: bool,
     close_event_deferred: bool,
+    /// Whether AppKit is closing this window, which nothing stops anymore.
+    is_closing: bool,
 }
 
 /// AppKit's own layout of a window's traffic lights, from before we first moved them.
@@ -122,6 +124,7 @@ impl MacosWindow {
                 touch_disqualified: false,
                 retired: false,
                 close_event_deferred: false,
+                is_closing: false,
                 ime_rect: Rect::default(),
                 last_mouse_pos: Vec2d::default(),
                 buttons_down: MouseButton::empty(),
@@ -616,6 +619,7 @@ impl MacosWindow {
     }
 
     pub fn close_window(&mut self) {
+        self.is_closing = true;
         unsafe {
             //get_macos_app_global();
             let () = msg_send![self.window, close];
@@ -663,13 +667,8 @@ impl MacosWindow {
             if self.is_nonactivating_panel() {
                 return;
             }
-            // `activate` is the macOS 14 replacement for activateIgnoringOtherApps:.
-            let has_activate: bool = msg_send![ns_app, respondsToSelector: sel!(activate)];
-            if has_activate {
-                let () = msg_send![ns_app, activate];
-            } else {
-                let () = msg_send![ns_app, activateIgnoringOtherApps: YES];
-            }
+            // macOS 14's `activate` does nothing for a window we just created, e.g., from a menu bar icon.
+            let () = msg_send![ns_app, activateIgnoringOtherApps: YES];
         }
     }
 
@@ -1075,7 +1074,8 @@ impl MacosWindow {
     }
 
     pub fn send_change_event(&mut self) {
-        if self.retired {
+        // AppKit takes a fullscreen window out of fullscreen to close it, which isn't how the user left it.
+        if self.retired || self.is_closing {
             return;
         }
         //return;
@@ -1329,10 +1329,8 @@ impl MacosWindow {
                 accept_close: accept_close.clone(),
             },
         ));
-        if !accept_close.get() {
-            return false;
-        }
-        true
+        self.is_closing = accept_close.get();
+        self.is_closing
     }
 
     pub fn send_window_closed_event(&mut self) {
