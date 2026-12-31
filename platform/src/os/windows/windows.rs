@@ -861,10 +861,16 @@ impl Cx {
             .and_then(|scope| d3d11_windows.iter().find(|window| window.window_id == scope))
             .map_or(0.0, |window| window.refresh_period);
         self.compute_pass_repaint_order(&mut passes_todo, time_now, frame_interval);
-        if !self.textures.1.retired.is_empty() {
+        // The records of replaced uploads wait for the GPU, too, and pile up with every redraw otherwise.
+        if !self.textures.1.retired.is_empty()
+            || self.draw_lists.has_pending_instance_retirements()
+        {
             self.poll_texture_lifetimes();
         }
         self.repaint_id += 1;
+        if passes_todo.is_empty() {
+            self.service_instance_retirements();
+        }
         let pass_time = self.pass_time(time_now);
         let scope = self.os.link_scope;
         // Which windows have a beat of their own. Only those are held back during
