@@ -1114,9 +1114,11 @@ impl Cx {
                     if let Some(window) =
                         d3d11_windows.iter_mut().find(|w| w.window_id == window_id)
                     {
-                        // A window not revealed yet gets shown and focused by its first present.
                         let is_hidden_run = std::env::var_os("MAKEPAD_HIDE_WINDOWS").is_some();
-                        if !window.first_draw && !is_hidden_run {
+                        if window.first_draw {
+                            // Its first present shows it, and then activates it too.
+                            window.is_activation_pending = true;
+                        } else if !is_hidden_run {
                             window.win32_window.activate();
                         }
                     }

@@ -973,6 +973,9 @@ impl Cx {
             // honours the same switch).
             if std::env::var_os("MAKEPAD_HIDE_WINDOWS").is_none() {
                 d3d11_window.win32_window.show();
+                if d3d11_window.is_activation_pending {
+                    d3d11_window.win32_window.activate();
+                }
             }
             d3d11_window.first_draw = false;
         }
@@ -1843,6 +1846,8 @@ pub struct D3d11Window {
     /// DPI factor the swap-chain buffers were last allocated for.
     pub alloc_dpi: f64,
     pub first_draw: bool,
+    /// Whether to bring the window to the front once its first present shows it.
+    pub is_activation_pending: bool,
     /// `None` between a device loss and the recovery driver rebuilding it. DXGI allows only
     /// one flip-model swap chain per HWND at a time, so the dead one has to be released
     /// before a replacement can be created against the same window.
@@ -1914,6 +1919,7 @@ impl D3d11Window {
 
         let mut window = D3d11Window {
             first_draw: true,
+            is_activation_pending: false,
             is_in_resize: false,
             window_id,
             alloc_size: wg.inner_size,
@@ -1956,6 +1962,7 @@ impl D3d11Window {
 
         let mut window = D3d11Window {
             first_draw: true,
+            is_activation_pending: false,
             is_in_resize: false,
             window_id,
             alloc_size: wg.inner_size,
