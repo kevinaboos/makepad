@@ -24,7 +24,7 @@ use {
     },
     std::mem::size_of,
     std::sync::{
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         Arc,
     },
 };
@@ -133,6 +133,8 @@ struct GameInputDiscovery {
     /// Bumped whenever the set of attached DirectInput controllers changes, which is the only
     /// time the (expensive) UI-side enumeration is worth doing.
     di_generation: AtomicU32,
+    /// Whether the discovery thread should leave the devices alone for now.
+    is_paused: AtomicBool,
 }
 
 /// A `IDirectInput8W` for the calling thread. DirectInput objects are not shared between
@@ -222,14 +224,26 @@ impl WindowsGameInput {
                         }
                     }
 
-                    if Arc::strong_count(&out) == 1 {
-                        return;
+                    loop {
+                        if Arc::strong_count(&out) == 1 {
+                            return;
+                        }
+                        std::thread::sleep(std::time::Duration::from_secs(2));
+                        if !out.is_paused.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        // Until we look again, `poll` finds out itself when a controller is gone.
+                        out.xinput_mask.store(0, Ordering::Relaxed);
                     }
-                    std::thread::sleep(std::time::Duration::from_secs(2));
                 }
             })
             .ok();
         discovery
+    }
+
+    /// Pauses looking for new controllers, or goes on with it. Those that we already know still work meanwhile.
+    pub fn set_discovery_paused(&self, is_paused: bool) {
+        self.discovery.is_paused.store(is_paused, Ordering::Relaxed);
     }
 
     pub fn init() -> Self {

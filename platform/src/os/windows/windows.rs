@@ -980,7 +980,10 @@ impl Cx {
 
         // Poll for new events and state updates
         let mut events = Vec::new();
+        let has_open_window = self.has_open_window();
         if let Some(game_input) = &mut self.os.windows_game_input {
+            // Without a window, looking for controllers would take more CPU time than everything else we do.
+            game_input.set_discovery_paused(!has_open_window);
             game_input.poll(|event| {
                 events.push(event);
             });
