@@ -62,6 +62,18 @@ pub(crate) fn exit_without_display(problem: &str) -> ! {
     std::process::exit(1);
 }
 
+/// Ends a process whose GPU driver is too old for us, saying why, rather than leaving it
+/// with windows that stay blank.
+pub(crate) fn exit_without_opengl(problem: &str) -> ! {
+    use std::io::Write as _;
+    let _ = writeln!(
+        std::io::stderr(),
+        "makepad: {problem}. The app needs a GPU driver with OpenGL ES 3.0, or with OpenGL 3.3 \
+         on X11. If it's a Mesa driver, setting LIBGL_ALWAYS_SOFTWARE=1 renders on the CPU instead."
+    );
+    std::process::exit(1);
+}
+
 fn forced_windowing_protocol_from_args() -> Option<WindowingProtocol> {
     for arg in std::env::args() {
         if let Some(value) = arg.strip_prefix("--linux-backend=") {
@@ -108,12 +120,14 @@ pub enum WindowingProtocol {
 impl Cx {
     pub fn event_loop(cx: Rc<RefCell<Cx>>) {
         // Hosted (`--stdin-loop`) rendering, chosen the same way as a window:
-        // Vulkan when a device answers, OpenGL ES otherwise, so a machine
+        // Vulkan when a device answers, OpenGL otherwise, so a machine
         // without a Vulkan driver still runs inside Studio or the wm. The
         // OpenGL side falls through to the windowed loop below, which creates
-        // the EGL context before handing over to the same stdin loop.
+        // its context before handing over to the same stdin loop.
         #[cfg(use_vulkan)]
-        if is_stdin_loop_mode() && gpu_preference() != GpuPreference::OpenGl {
+        if is_stdin_loop_mode()
+            && !matches!(gpu_preference(), GpuPreference::OpenGl | GpuPreference::Glx)
+        {
             match super::vulkan::CxVulkan::new_offscreen() {
                 Ok(vulkan) => {
                     let mut cx = cx.borrow_mut();
@@ -131,19 +145,19 @@ impl Cx {
                     panic!("Offscreen Vulkan initialization failed: {error}")
                 }
                 Err(error) => {
-                    crate::log!("Vulkan unavailable ({error}); hosting with OpenGL ES");
+                    crate::log!("Vulkan unavailable ({error}); hosting with OpenGL");
                 }
             }
         }
         let protocol = detect_windowing_protocol();
-        // Vulkan windowing needs Wayland; an X11 session renders with OpenGL ES
-        // (the X11 loop creates its own EGL context) unless Vulkan was insisted on.
+        // Vulkan windowing needs Wayland; an X11 session renders with OpenGL
+        // (the X11 loop creates its own context) unless Vulkan was insisted on.
         #[cfg(use_vulkan)]
         if protocol != WindowingProtocol::Wayland {
             if gpu_preference() == GpuPreference::Vulkan {
                 panic!("Linux Vulkan windowing requires Wayland; launch inside a Wayland session or build with MAKEPAD=linux_direct+vulkan for exclusive display access");
             }
-            crate::log!("{protocol:?} session: Vulkan windowing needs Wayland; rendering with OpenGL ES");
+            crate::log!("{protocol:?} session: Vulkan windowing needs Wayland; rendering with OpenGL");
         }
 
         // Show environment variables

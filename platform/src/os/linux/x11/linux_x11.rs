@@ -1,17 +1,18 @@
 use {
     self::super::super::{
         egl_sys,
+        gpu_preference::{gpu_preference, GpuPreference},
         linux_video_playback::GStreamerVideoPlayer,
         linux_video_player::{prepare_desktop_linux_video, LinuxPrepareResult, LinuxVideoPlayer},
         opengl_cx::OpenglCx,
         v4l2_camera_player::V4l2CameraPlayer,
-        windowing_backend::is_background_launch,
+        windowing_backend::{exit_without_opengl, is_background_launch},
         x11::x11_sys,
         x11::xlib_app::*,
         x11::xlib_event::*,
         x11::xlib_window::XlibWindow,
     },
-    self::super::opengl_x11::OpenglWindow,
+    self::super::{opengl_glx, opengl_x11::OpenglWindow},
     crate::{
         background_launch,
         cx::{Cx, LinuxWindowParams, OsType},
@@ -43,6 +44,28 @@ fn log_linux_backdrop_unsupported_once() {
 
 pub fn x11_event_loop(cx: Rc<RefCell<Cx>>) {
     X11Cx::event_loop_impl(cx)
+}
+
+/// Creates an OpenGL ES 3.0 context through EGL, or a desktop OpenGL one through GLX if
+/// this driver has no OpenGL ES 3.0. Exits if it has neither.
+unsafe fn create_opengl_cx(display: *mut x11_sys::Display, is_stdin_loop: bool) -> OpenglCx {
+    // A hosted app's host may share its frames as EGL images, which GLX doesn't have. But
+    // it can't on a driver without OpenGL ES 3.0, so then GLX is fine for a hosted app too.
+    let egl_problem = if gpu_preference() == GpuPreference::Glx && !is_stdin_loop {
+        "MAKEPAD_GPU asks for GLX".to_string()
+    } else {
+        match OpenglCx::from_egl_platform_display(egl_sys::EGL_PLATFORM_X11_EXT, display) {
+            Ok(opengl_cx) => return opengl_cx,
+            Err(problem) => problem,
+        }
+    };
+    match opengl_glx::create_opengl_cx(display) {
+        Ok(opengl_cx) => {
+            crate::log!("{egl_problem}; rendering with desktop OpenGL through GLX");
+            opengl_cx
+        }
+        Err(glx_problem) => exit_without_opengl(&format!("{egl_problem}, and {glx_problem}")),
+    }
 }
 
 pub struct X11Cx {
@@ -79,12 +102,8 @@ impl X11Cx {
         // Stdin-loop runs Linux child rendering through the X11 backend.
         // Keep EGL platform selection consistent to avoid mixed X11/Wayland
         // context behavior in WSL/Xwayland setups.
-        cx.borrow_mut().os.opengl_cx = Some(unsafe {
-            OpenglCx::from_egl_platform_display(
-                egl_sys::EGL_PLATFORM_X11_EXT,
-                get_xlib_app_global().display,
-            )
-        });
+        cx.borrow_mut().os.opengl_cx =
+            Some(unsafe { create_opengl_cx(get_xlib_app_global().display, is_stdin_loop) });
 
         if is_stdin_loop {
             cx.borrow_mut().in_makepad_studio = true;

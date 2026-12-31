@@ -12,7 +12,7 @@ metadata.makepad-auto-version = "ue5pTU0e_KaMiNqLQpo2CaD-WeQ="
 [features]
 # Desktop Linux binaries carry both renderers and choose when they start:
 # Vulkan when a hardware device answers, OpenGL ES otherwise (no driver, only
-# a software rasterizer, an X11 session). `MAKEPAD_GPU=auto|gl|vulkan`
+# a software rasterizer, an X11 session). `MAKEPAD_GPU=auto|gl|glx|vulkan`
 # overrides that at run time; see os/linux/gpu_preference.rs. On by default so
 # a distributed binary gets the faster API wherever one exists, without the
 # app or its user configuring anything.

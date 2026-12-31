@@ -23,7 +23,7 @@ use crate::os::linux::gl_sys;
 /// GL API type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GlApi {
-    /// Desktop OpenGL (macOS).
+    /// Desktop OpenGL (macOS, and Linux drivers without OpenGL ES 3.0).
     GL,
     /// OpenGL ES (Linux, Android, Windows via ANGLE).
     GLES,
@@ -67,7 +67,10 @@ impl GlRenderBridge {
         self.inner.get_proc_address(name)
     }
 
-    /// GL API type (GL on macOS, GLES on Linux/Android/Windows).
+    /// GL API type (GL on macOS, GLES on Android/Windows, either one on Linux).
+    ///
+    /// On Linux, GL means that the context comes from GLX, so the `egl_*` functions then
+    /// return its X11 `Display`, `GLXFBConfig` and `GLXContext`.
     pub fn gl_api(&self) -> GlApi {
         self.inner.gl_api()
     }
@@ -137,6 +140,7 @@ impl Cx {
                 opengl_cx.egl_context,
                 opengl_cx.libegl.eglGetProcAddress.unwrap(),
                 opengl_cx.libegl.eglMakeCurrent.unwrap(),
+                if opengl_cx.libgl.is_desktop { GlApi::GL } else { GlApi::GLES },
             ),
         }
     }
@@ -172,7 +176,9 @@ impl Cx {
         unsafe {
             (gl.glBindVertexArray)(0);
             (gl.glBindBuffer)(gl_sys::ARRAY_BUFFER, 0);
-            (gl.glBindBuffer)(gl_sys::ELEMENT_ARRAY_BUFFER, 0);
+            if !gl.is_desktop {
+                (gl.glBindBuffer)(gl_sys::ELEMENT_ARRAY_BUFFER, 0);
+            }
             (gl.glBindBuffer)(gl_sys::UNIFORM_BUFFER, 0);
             (gl.glBindFramebuffer)(gl_sys::FRAMEBUFFER, 0);
             (gl.glBindRenderbuffer)(gl_sys::RENDERBUFFER, 0);
@@ -204,6 +210,7 @@ impl Cx {
                 display.egl_context,
                 display.libegl.eglGetProcAddress.unwrap(),
                 display.libegl.eglMakeCurrent.unwrap(),
+                GlApi::GLES,
             ),
         }
     }

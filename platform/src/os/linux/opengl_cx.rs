@@ -4,6 +4,7 @@ use std::ffi::{c_void, CString};
 use crate::{
     egl_sys::{self, LibEgl},
     gl_sys::{self, LibGl},
+    os::linux::opengl::get_gl_string,
     Cx, DrawPassClearColor, DrawPassClearDepth, DrawPassId,
 };
 
@@ -67,35 +68,46 @@ fn egl_error_name(error: egl_sys::EGLint) -> &'static str {
     }
 }
 
+/// The major version in an OpenGL ES context's `GL_VERSION`, which looks like
+/// "OpenGL ES 3.2 Mesa 25.2.8", or like "OpenGL ES-CM 1.1" for OpenGL ES 1.
+fn es_major_version(version: &str) -> Option<u32> {
+    let (_, number) = version.strip_prefix("OpenGL ES")?.split_once(' ')?;
+    number.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
+}
+
+fn ensure(succeeded: bool, problem: &str) -> Result<(), String> {
+    if succeeded { Ok(()) } else { Err(problem.to_string()) }
+}
+
 impl OpenglCx {
+    /// Creates an OpenGL ES 3.0 context, or says why this driver can't give us one.
     pub unsafe fn from_egl_platform_display<T>(
         egl_platform: egl_sys::EGLenum,
         egl_platform_display: *mut T,
-    ) -> OpenglCx {
+    ) -> Result<OpenglCx, String> {
         let egl_platform_display = egl_platform_display as *mut c_void;
 
         // Load EGL function pointers.
-        let libegl = LibEgl::try_load().expect("can't load LibEGL");
+        let libegl = LibEgl::try_load().ok_or("can't load libEGL")?;
 
         let mut major = 0;
         let mut minor = 0;
 
-        let egl_display = (libegl.eglGetPlatformDisplayEXT.unwrap())(
-            egl_platform,
-            egl_platform_display,
-            std::ptr::null(),
-        );
-        assert!(!egl_display.is_null(), "can't get EGL platform display");
+        let get_platform_display =
+            libegl.eglGetPlatformDisplayEXT.ok_or("EGL has no eglGetPlatformDisplayEXT")?;
+        let egl_display =
+            get_platform_display(egl_platform, egl_platform_display, std::ptr::null());
+        ensure(!egl_display.is_null(), "can't get EGL platform display")?;
 
-        assert!(
+        ensure(
             (libegl.eglInitialize.unwrap())(egl_display, &mut major, &mut minor) != 0,
             "can't initialize EGL",
-        );
+        )?;
 
-        assert!(
+        ensure(
             (libegl.eglBindAPI.unwrap())(egl_sys::EGL_OPENGL_ES_API) != 0,
             "can't bind EGL_OPENGL_ES_API",
-        );
+        )?;
 
         // Choose framebuffer configuration with depth support for window rendering.
         // Keep a fallback chain because Linux drivers vary widely in advertised configs.
@@ -187,7 +199,7 @@ impl OpenglCx {
                 break;
             }
         }
-        assert!(matched_egl_configs == 1, "eglChooseConfig failed");
+        ensure(matched_egl_configs == 1, "EGL has no config for OpenGL ES 3.0")?;
 
         // Sanity-check selected depth/stencil sizes so z-testing on the default framebuffer works.
         let mut depth_bits = 0;
@@ -223,8 +235,28 @@ impl OpenglCx {
             egl_sys::EGL_NO_CONTEXT,
             ctx_attribs.as_ptr() as _,
         );
-        assert!(!egl_context.is_null(), "eglCreateContext failed");
+        ensure(!egl_context.is_null(), "EGL can't create an OpenGL ES 3.0 context")?;
 
+        OpenglCx::new(
+            libegl,
+            egl_display,
+            egl_config,
+            egl_context,
+            egl_platform,
+            egl_platform_display,
+        )?
+        .ensure_es3()
+    }
+
+    /// Wraps a context, after loading its GL functions through `libegl`.
+    pub(crate) fn new(
+        libegl: LibEgl,
+        egl_display: egl_sys::EGLDisplay,
+        egl_config: egl_sys::EGLConfig,
+        egl_context: egl_sys::EGLContext,
+        egl_platform: egl_sys::EGLenum,
+        egl_platform_display: *mut c_void,
+    ) -> Result<OpenglCx, String> {
         let libgl = LibGl::try_load(|s| {
             for s in s {
                 let s = CString::new(*s).unwrap();
@@ -234,8 +266,7 @@ impl OpenglCx {
                 }
             }
             0 as *const _
-        })
-        .expect("Cant load openGL functions");
+        })?;
 
         // Wayland windows must not block in eglSwapBuffers; see the `swap_interval`
         // field docs.
@@ -247,7 +278,7 @@ impl OpenglCx {
             1
         };
 
-        OpenglCx {
+        Ok(OpenglCx {
             libegl,
             libgl,
             egl_display,
@@ -260,7 +291,39 @@ impl OpenglCx {
             make_current_error_logged: Cell::new(false),
             swap_error_logged: Cell::new(false),
             swap_wait: Cell::new(std::time::Duration::ZERO),
+        })
+    }
+
+    /// Fails if the driver gave us an older context than we asked for.
+    ///
+    /// NVIDIA's 340 driver does that: we get OpenGL ES 2.0, on which our draw calls do
+    /// nothing, so the window would stay blank without a single error.
+    unsafe fn ensure_es3(self) -> Result<OpenglCx, String> {
+        let make_current = self.libegl.eglMakeCurrent.unwrap();
+        let mut surface = egl_sys::EGL_NO_SURFACE;
+        let mut is_current = make_current(self.egl_display, surface, surface, self.egl_context) != 0;
+        if !is_current {
+            // Some drivers can't make a context current without a surface.
+            surface = self.libegl.create_1x1_pbuffer(self.egl_display, self.egl_config);
+            is_current = !surface.is_null()
+                && make_current(self.egl_display, surface, surface, self.egl_context) != 0;
         }
+        let (mut version, mut renderer) = Default::default();
+        if is_current {
+            version = get_gl_string(&self.libgl, gl_sys::VERSION);
+            renderer = get_gl_string(&self.libgl, gl_sys::RENDERER);
+            self.clear_current();
+        }
+        if !surface.is_null() {
+            (self.libegl.eglDestroySurface.unwrap())(self.egl_display, surface);
+        }
+        // If we can't tell, we assume that we got what we asked for.
+        if es_major_version(&version).is_none_or(|major| major >= 3) {
+            return Ok(self);
+        }
+        (self.libegl.eglDestroyContext.unwrap())(self.egl_display, self.egl_context);
+        (self.libegl.eglTerminate.unwrap())(self.egl_display);
+        Err(format!("EGL only has {version:?} for {renderer:?}"))
     }
 
     /// Returns whether the context became current. A `false` means every GL call that

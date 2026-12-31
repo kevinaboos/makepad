@@ -33,6 +33,8 @@ impl Cx {
         texture: &Texture,
     ) -> Option<LinuxOwnedImage> {
         let opengl_cx = self.os.opengl_cx.as_ref().unwrap();
+        // GLX has no EGL images, so the host then copies the pixels instead.
+        let create_image = opengl_cx.libegl.eglCreateImageKHR?;
         // RunView swapchains can be created during UI draw before the normal
         // repaint path calls `make_current`, especially on Wayland hosts.
         opengl_cx.make_current();
@@ -44,7 +46,7 @@ impl Cx {
             // Ensure texture allocation/upload work is visible before export.
             (self.os.gl().glFinish)();
 
-            let egl_image = (opengl_cx.libegl.eglCreateImageKHR.unwrap())(
+            let egl_image = create_image(
                 opengl_cx.egl_display,
                 opengl_cx.egl_context,
                 egl_sys::EGL_GL_TEXTURE_2D_KHR,

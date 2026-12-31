@@ -20,7 +20,7 @@ use crate::os::linux::linux_video_player::{
 };
 use crate::os::linux::v4l2_camera_player::V4l2CameraPlayer;
 use crate::os::linux::windowing_backend::{
-    exit_without_display, is_background_launch, UI_TICK_INTERVAL,
+    exit_without_display, exit_without_opengl, is_background_launch, UI_TICK_INTERVAL,
 };
 use crate::wayland::wayland_app::WaylandApp;
 use crate::wayland::xkb_sys;
@@ -143,7 +143,7 @@ impl WaylandCx {
         let vulkan_fifo_presents_queue = {
             use crate::os::linux::gpu_preference::{gpu_preference, GpuPreference};
             let preference = gpu_preference();
-            if preference == GpuPreference::OpenGl {
+            if matches!(preference, GpuPreference::OpenGl | GpuPreference::Glx) {
                 None
             } else {
                 match crate::os::linux::vulkan::CxVulkan::new_wayland(display_ptr.cast()) {
@@ -171,6 +171,7 @@ impl WaylandCx {
                     egl_sys::EGL_PLATFORM_WAYLAND_KHR,
                     display_ptr as NativeDisplayType,
                 )
+                .unwrap_or_else(|problem| exit_without_opengl(&problem))
             });
         }
         cx.borrow_mut().os.gpu_backend = Some(if vulkan_active {
