@@ -958,7 +958,10 @@ impl Window {
             .caption_bar_height_override
             .or(self.system_caption_bar_height)
             // A window that starts out in fullscreen has no traffic lights to size the bar around yet.
-            .or_else(|| matches!(cx.os_type(), OsType::Macos).then_some(DEFAULT_MACOS_CAPTION_BAR_HEIGHT));
+            .or_else(|| {
+                let is_fullscreen = matches!(cx.os_type(), OsType::Macos) && self.window.handle.is_fullscreen(cx);
+                is_fullscreen.then_some(DEFAULT_MACOS_CAPTION_BAR_HEIGHT)
+            });
         if let Some(h) = height {
             let caption_bar = self.view(cx, ids!(caption_bar));
             if let Some(mut bar) = caption_bar.borrow_mut() {
