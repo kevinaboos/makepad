@@ -34,9 +34,9 @@ pub struct CxDrawShaderOptions {
     /// never-blending pipeline), D3D11 binds a blend state with BlendEnable
     /// off, Vulkan keys its pipeline on the flag, GL and WebGL toggle
     /// GL_BLEND around the call, and the gpusim rasteriser blends only
-    /// when the target is BGRA8 AND the flag is set. With `true`, GL, WebGL,
+    /// when the target is BGRA8 AND the flag is set. With `true`, WebGL,
     /// D3D11 and Vulkan blend into any target format the pass gives them;
-    /// only Metal's data formats stay unblended. Shaders declared with
+    /// only Metal's and GL's data formats stay unblended. Shaders declared with
     /// `alpha_blend: false` must output alpha 1.0 or intend a raw write.
     pub alpha_blend: bool,
     pub backface_culling: bool,
@@ -758,8 +758,9 @@ pub struct DrawShaderUniformBufferInput {
 /// The pixel format of the color attachment a shader renders into. Backends
 /// that bake the target format into their pipeline state (Metal, D3D,
 /// Vulkan) read this when building the pipeline; GL-family backends ignore
-/// it (the FBO's texture format decides). Declared in the shader DSL as
-/// `color_format: @Rf32`; the default is the swapchain's BGRA8.
+/// it (the FBO's texture format decides), except that GL doesn't blend data
+/// formats either. Declared in the shader DSL as `color_format: @Rf32`; the
+/// default is the swapchain's BGRA8.
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
 pub enum DrawShaderColorFormat {
     #[default]

@@ -6,7 +6,7 @@ use {
         draw_pass::{DrawPassClearColor, DrawPassClearDepth, DrawPassId},
         draw_shader::{
             CxDrawShader, CxDrawShaderCode, CxDrawShaderMapping, DrawShaderAttrFormat,
-            DrawShaderId, DrawShaderTextureInput,
+            DrawShaderColorFormat, DrawShaderId, DrawShaderTextureInput,
         },
         draw_vars::DrawVars,
         event::{Event, TextureHandleReadyEvent},
@@ -1009,6 +1009,10 @@ impl Cx {
                         );
                     }
                 }
+                // Shaders for data targets (`color_format`) write their values as they are.
+                // Some drivers also refuse to blend into 32-bit floats.
+                let blend = draw_call.options.alpha_blend
+                    && sh.mapping.color_format == DrawShaderColorFormat::Bgra8Unorm;
                 unsafe {
                     (gl.glUseProgram)(shgl.program);
                     (gl.glBindVertexArray)(draw_item.os.vao.as_ref().unwrap().vao.unwrap());
@@ -1018,10 +1022,10 @@ impl Cx {
                         0 as gl_sys::GLboolean
                     });
                     // Blending is the pass default (`set_default_depth_and_blend_mode`);
-                    // only an `alpha_blend: false` call touches the state, and it
+                    // only a call that doesn't blend touches the state, and it
                     // restores it after its draw below, so the default path issues
                     // no extra GL calls.
-                    if !draw_call.options.alpha_blend {
+                    if !blend {
                         (gl.glDisable)(gl_sys::BLEND);
                     }
                     if draw_call.options.backface_culling {
@@ -1194,7 +1198,7 @@ impl Cx {
                     (gl.glBindVertexArray)(0);
                     (gl.glUseProgram)(0);
                     (gl.glDepthMask)(gl_sys::TRUE);
-                    if !draw_call.options.alpha_blend {
+                    if !blend {
                         (gl.glEnable)(gl_sys::BLEND);
                     }
                 }
@@ -3672,7 +3676,7 @@ impl CxTexture {
             self.os.allocation_target = texture_target;
             unsafe { (gl.glBindTexture)(texture_target, self.os.gl_texture.unwrap()) };
             match &alloc.pixel {
-                TexturePixel::BGRAu8 | TexturePixel::RGBAf16 | TexturePixel::RGBAf32 => unsafe {
+                TexturePixel::BGRAu8 | TexturePixel::RGBAf16 => unsafe {
                     // LINEAR: render targets are sampled with sample/sample_as_bgra (Linear), e.g. the
                     // Gaussian blur and CachedView. Since we no longer bind sampler objects, the texture
                     // object must carry that filter (it was previously supplied by the sampler object).
@@ -3703,15 +3707,11 @@ impl CxTexture {
                             gl_sys::CLAMP_TO_EDGE as i32,
                         );
                     }
-                    let (data_type, sized_format) = match &alloc.pixel {
-                        TexturePixel::BGRAu8 => (gl_sys::UNSIGNED_BYTE, gl_sys::RGBA8),
-                        TexturePixel::RGBAf16 => (gl_sys::HALF_FLOAT, gl_sys::RGBA16F),
-                        TexturePixel::RGBAf32 => (gl_sys::FLOAT, gl_sys::RGBA32F),
-                        _ => unreachable!(),
+                    // Without the size in the format, OpenGL ES can't render to floats.
+                    let (internal_format, data_type) = match &alloc.pixel {
+                        TexturePixel::RGBAf16 => (gl_sys::RGBA16F, gl_sys::HALF_FLOAT),
+                        _ => (gl_sys::RGBA8, gl_sys::UNSIGNED_BYTE),
                     };
-                    // Desktop OpenGL doesn't look at the data type, so there a plain RGBA texture
-                    // would only get 8 bits per channel.
-                    let internal_format = if gl.is_desktop { sized_format } else { gl_sys::RGBA };
                     if is_cube {
                         for target in [
                             gl_sys::TEXTURE_CUBE_MAP_POSITIVE_X,
@@ -3747,11 +3747,15 @@ impl CxTexture {
                         );
                     }
                 },
-                TexturePixel::Rf32 => unsafe {
-                    // Float data target (RenderRf32): NEAREST — float
-                    // filtering needs an extension and its consumers sample
-                    // with sample_nearest anyway. Requires
+                TexturePixel::Rf32 | TexturePixel::RGBAf32 => unsafe {
+                    // 32-bit float data targets (RenderRf32, RenderRGBAf32):
+                    // NEAREST — filtering them needs an extension and their
+                    // consumers sample with sample_nearest anyway. Requires
                     // EXT_color_buffer_float on GLES3/WebGL2.
+                    let (internal_format, format) = match &alloc.pixel {
+                        TexturePixel::RGBAf32 => (gl_sys::RGBA32F, gl_sys::RGBA),
+                        _ => (gl_sys::R32F, gl_sys::RED),
+                    };
                     (gl.glTexParameteri)(
                         texture_target,
                         gl_sys::TEXTURE_MIN_FILTER,
@@ -3775,11 +3779,11 @@ impl CxTexture {
                     (gl.glTexImage2D)(
                         gl_sys::TEXTURE_2D,
                         0,
-                        gl_sys::R32F as i32,
+                        internal_format as i32,
                         width as i32,
                         height as i32,
                         0,
-                        gl_sys::RED,
+                        format,
                         gl_sys::FLOAT,
                         ptr::null(),
                     );
