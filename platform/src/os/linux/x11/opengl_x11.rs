@@ -181,10 +181,8 @@ impl Cx {
             );
             return;
         }
-        // Upload pixels without row-flip.  OpenGL FBO content has
-        // bottom-left origin; the RunView shader flips Y when sampling
-        // (via the y_flip instance), keeping both the DMA-buf and
-        // software-fallback paths consistent.
+        // The app rendered into a texture, so its frame has the top row first,
+        // like one that it shares as a DMA-BUF. So no path needs a row flip.
         let opengl_cx = self.os.opengl_cx.as_ref().unwrap();
         opengl_cx.make_current();
 
