@@ -692,7 +692,7 @@ impl X11Cx {
                             xlib_app.copy_to_clipboard(
                                 &content,
                                 window.xlib_window.window.unwrap(),
-                                x11_sys::CurrentTime as u64,
+                                x11_sys::CurrentTime as x11_sys::Time,
                             )
                         }
                     }
@@ -703,7 +703,7 @@ impl X11Cx {
                             xlib_app.set_primary_selection(
                                 &content,
                                 window.xlib_window.window.unwrap(),
-                                x11_sys::CurrentTime as u64,
+                                x11_sys::CurrentTime as x11_sys::Time,
                             )
                         }
                     }

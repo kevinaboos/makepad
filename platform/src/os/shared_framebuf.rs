@@ -47,7 +47,6 @@ impl LinuxSharedSoftwareBuffer {
 
         unsafe extern "C" {
             fn memfd_create(name: *const std::os::raw::c_char, flags: u32) -> i32;
-            fn ftruncate(fd: i32, length: i64) -> i32;
         }
 
         let name = b"makepad-runview\0";
@@ -63,7 +62,7 @@ impl LinuxSharedSoftwareBuffer {
                 "software buffer too large",
             )
         })?;
-        if unsafe { ftruncate(fd.as_raw_fd(), len_i64) } != 0 {
+        if unsafe { crate::os::linux::libc_sys::ftruncate(fd.as_raw_fd(), len_i64) } != 0 {
             return Err(std::io::Error::last_os_error());
         }
 

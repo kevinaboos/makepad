@@ -77,6 +77,12 @@ extern "C" {
         errorfds: *mut fd_set,
         timeout: *mut timeval,
     ) -> c_int;
+    // On 32-bit bionic and glibc, the plain `mmap` and `ftruncate` take a 32-bit
+    // `off_t`; the `64` versions take 64 bits on every ABI.
+    #[cfg_attr(
+        any(target_os = "android", all(target_os = "linux", target_env = "gnu")),
+        link_name = "mmap64"
+    )]
     pub fn mmap(
         addr: *mut c_void,
         length: size_t,
@@ -87,6 +93,10 @@ extern "C" {
     ) -> *mut c_void;
     pub fn munmap(addr: *mut c_void, length: size_t) -> c_int;
     pub fn memfd_create(name: *const c_char, flags: c_uint) -> c_int;
+    #[cfg_attr(
+        any(target_os = "android", all(target_os = "linux", target_env = "gnu")),
+        link_name = "ftruncate64"
+    )]
     pub fn ftruncate(fd: c_int, length: off_t) -> c_int;
     pub fn read(fd: c_int, buf: *mut c_void, count: size_t) -> c_int;
     pub fn write(fd: c_int, buf: *const c_void, count: size_t) -> isize;

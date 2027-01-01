@@ -1678,7 +1678,7 @@ impl XlibApp {
         }
     }
 
-    pub unsafe fn copy_to_clipboard(&mut self, text: &String, window_id: c_ulong, time: u64) {
+    pub unsafe fn copy_to_clipboard(&mut self, text: &String, window_id: c_ulong, time: x11_sys::Time) {
         // store the text on the clipboard
         self.clipboard = text.clone();
         // lets set the owner
@@ -1686,7 +1686,7 @@ impl XlibApp {
         x11_sys::XFlush(self.display);
     }
 
-    pub unsafe fn set_primary_selection(&mut self, text: &str, window_id: c_ulong, time: u64) {
+    pub unsafe fn set_primary_selection(&mut self, text: &str, window_id: c_ulong, time: x11_sys::Time) {
         self.primary_selection = text.to_string();
         x11_sys::XSetSelectionOwner(self.display, self.atoms.primary, window_id, time);
         x11_sys::XFlush(self.display);

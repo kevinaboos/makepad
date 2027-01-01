@@ -91,16 +91,15 @@ makepad-objc-sys = { path = "../libs/objc-sys", version = "1.0.0" }
 makepad-apple-sys = { path = "../libs/apple_sys", version = "1.0.0" }
 
 [target.aarch64-unknown-linux-gnu.dependencies]
-wayland-client = { path = "../libs/linux/wayland-client" }
-wayland-protocols = { path = "../libs/linux/wayland-protocols", features = ["client", "unstable", "staging"] }
-wayland-egl = { path = "../libs/linux/wayland-egl" }
 naga = { path = "../libs/vulkan/naga", version = "27.0", features = ["wgsl-in", "spv-out"]}
 
 [target.x86_64-unknown-linux-gnu.dependencies]
+naga = { path = "../libs/vulkan/naga", version = "27.0", features = ["wgsl-in", "spv-out"]}
+
+[target.'cfg(all(target_os = "linux", not(target_env = "ohos")))'.dependencies]
 wayland-client = { path = "../libs/linux/wayland-client" }
 wayland-protocols = { path = "../libs/linux/wayland-protocols", features = ["client", "unstable", "staging"] }
 wayland-egl = { path = "../libs/linux/wayland-egl" }
-naga = { path = "../libs/vulkan/naga", version = "27.0", features = ["wgsl-in", "spv-out"]}
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ash = { path = "../libs/vulkan/ash", version = "0.38" }
