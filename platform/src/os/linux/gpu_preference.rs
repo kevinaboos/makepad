@@ -11,9 +11,11 @@
 //! instead (see `x11/opengl_glx.rs`). `glx` asks for that on any driver, and
 //! means `gl` on Wayland and in hosted apps.
 //!
-//! Windowed and hosted (`--stdin-loop`) apps consult this. The direct (DRM/KMS)
-//! renderer of such a build is Vulkan-only, and an OpenGL-only build
-//! (`MAKEPAD=gl`, or no `vulkan` feature) only looks for `glx`.
+//! Windowed and hosted (`--stdin-loop`) apps consult this. A host that renders
+//! with OpenGL can't show the frames of a Vulkan app, so it has to start its
+//! apps with `gl`. The direct (DRM/KMS) renderer of such a build is
+//! Vulkan-only, and an OpenGL-only build (`MAKEPAD=gl`, or no `vulkan`
+//! feature) only looks for `glx`.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum GpuPreference {

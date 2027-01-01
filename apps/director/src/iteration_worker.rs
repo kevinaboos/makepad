@@ -86,6 +86,8 @@ pub enum Request {
     },
     HostPort {
         port: u16,
+        /// Whether the UI, which shows the embedded apps, renders with OpenGL.
+        opengl: bool,
     },
     HostRegistered {
         client: u64,
@@ -323,6 +325,7 @@ struct Host {
     recordings: RecordingState,
     embedding_commands: SyncSender<crate::iteration_host::HostCommand>,
     embedding_port: Option<u16>,
+    embedding_opengl: bool,
     embedding_pending: BTreeMap<u64, PendingEmbedded>,
     embedding_unregister: BTreeSet<u64>,
     full_preview: Option<Arc<Preview>>,
@@ -856,6 +859,7 @@ fn host(
         design_snapshots: BTreeMap::new(),
         embedding_commands,
         embedding_port: None,
+        embedding_opengl: false,
         embedding_pending: BTreeMap::new(),
         embedding_unregister: BTreeSet::new(),
         note: String::new(),
@@ -1298,7 +1302,7 @@ impl Host {
             } => self.feedback_report(&flow, requirement, todos),
             Request::Test { flow, action } => self.test_request(&flow, action),
             Request::SetLifecycle { flow, state } => self.set_lifecycle(&flow, state),
-            Request::HostPort { port } => self.host_port(port),
+            Request::HostPort { port, opengl } => self.host_port(port, opengl),
             Request::HostRegistered { client } => self.host_registered(client),
             Request::FullPreview { recording } => self.select_full_preview(recording),
             Request::OpenImage { flow, preview_id } => {
@@ -2838,6 +2842,7 @@ impl Host {
             design_snapshots: BTreeMap::new(),
             embedding_commands,
             embedding_port: None,
+            embedding_opengl: false,
             embedding_pending: BTreeMap::new(),
             embedding_unregister: BTreeSet::new(),
             note: String::new(),

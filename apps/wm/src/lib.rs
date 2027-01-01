@@ -4341,6 +4341,11 @@ impl MatchEvent for App {
         if let Some(mut desk) = self.desk(cx).borrow_mut::<WmDesk>() { desk.wallpaper = wallpaper; }
         let sheet = desktop_style::StyleSheet::load(self.build.style);
         host::set_child_env("MAKEPAD_WIDGET_STYLE", std::ffi::OsStr::new(&sheet.name));
+        // An app renders with Vulkan if it can, but then it can't share its
+        // frames with a host that renders with OpenGL.
+        if cx.gpu_backend() == GpuBackend::OpenGl {
+            host::set_child_env("MAKEPAD_GPU", std::ffi::OsStr::new("gl"));
+        }
         self.module_host.apply_style(cx, &sheet);
         self.stylesheet = Some(sheet);
         let source = theme::load_theme_source(&theme_name);

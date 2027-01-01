@@ -33,13 +33,14 @@ fn fresh_run_identity() -> (String, u64) {
 }
 
 impl Host {
-    fn host_port(&mut self, port: u16) -> Result<Value, String> {
+    fn host_port(&mut self, port: u16, opengl: bool) -> Result<Value, String> {
         if port == 0 { return Err("Iteration host did not bind a real port".into()); }
         if self.embedding_port.is_some_and(|existing| existing != port)
             && (!self.embedding_pending.is_empty() || self.apps.values().any(|run| run.embedding_client.is_some())) {
             return Err("Cannot replace the embedding host while it owns pending or live app runs".into());
         }
         self.embedding_port = Some(port);
+        self.embedding_opengl = opengl;
         self.changed = true;
         self.poll_embedding();
         Ok(json::obj(vec![("port", Value::Int(i64::from(port)))]))

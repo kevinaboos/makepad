@@ -745,6 +745,11 @@ impl Host {
                 .env("STUDIO_HOST", format!("http://127.0.0.1:{port}"))
                 .env("STUDIO_BUILD", client.to_string())
                 .env("STUDIO_CRATE", &state.config.binary);
+            // The app renders with Vulkan if it can, but then it can't share its
+            // frames with a host that renders with OpenGL.
+            if self.embedding_opengl {
+                command.env("MAKEPAD_GPU", "gl");
+            }
         }
         configure_process_group(&mut command);
         let mut child = command.spawn().map_err(err)?;

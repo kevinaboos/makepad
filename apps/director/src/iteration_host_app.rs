@@ -134,9 +134,10 @@ impl App {
             match event {
                 HostEvent::Listening { port } => {
                     self.iteration_host.port = Some(port);
+                    let opengl = cx.gpu_backend() == GpuBackend::OpenGl;
                     self.iteration_host
                         .worker_requests
-                        .push_back(IterationRequest::HostPort { port });
+                        .push_back(IterationRequest::HostPort { port, opengl });
                 }
                 HostEvent::Registered { client, .. } => self
                     .iteration_host
