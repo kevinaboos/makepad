@@ -80,7 +80,8 @@ impl Cx {
         // `start_timer(0, 0.008, true)` (which maps id 0 onto a SignalPoll timer)
         // and once here — so every idle tick ran the whole signal/action/network
         // drain twice and posted two WM_TIMERs.
-        with_win32_app(|app| app.start_signal_poll(SIGNAL_POLL_MS));
+        // The first window speeds it up, since an app can also start without one.
+        with_win32_app(|app| app.start_signal_poll(SIGNAL_POLL_WINDOWLESS_MS));
         Win32App::event_loop();
     }
 
