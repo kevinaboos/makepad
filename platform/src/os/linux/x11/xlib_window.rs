@@ -102,6 +102,7 @@ impl XlibWindow {
         size: Vec2d,
         position: Option<Vec2d>,
         is_fullscreen: bool,
+        is_minimized: bool,
         visual_info: x11_sys::XVisualInfo,
         custom_window_chrome: bool,
         native_appearance: NativeAppearance,
@@ -216,6 +217,11 @@ impl XlibWindow {
                 size_hints.y = pos.y as c_int;
             }
 
+            // Mapping the window then leaves it minimized, so it never shows up first.
+            let mut minimized_hints = mem::zeroed::<x11_sys::XWMHints>();
+            minimized_hints.flags = x11_sys::StateHint;
+            minimized_hints.initial_state = x11_sys::IconicState;
+
             x11_sys::Xutf8SetWMProperties(
                 display,
                 window,
@@ -224,7 +230,7 @@ impl XlibWindow {
                 ptr::null_mut(),
                 0,
                 &mut size_hints,
-                ptr::null_mut(),
+                if is_minimized { &mut minimized_hints } else { ptr::null_mut() },
                 ptr::null_mut(),
             );
 

@@ -80,7 +80,8 @@ impl Cx {
         // `start_timer(0, 0.008, true)` (which maps id 0 onto a SignalPoll timer)
         // and once here — so every idle tick ran the whole signal/action/network
         // drain twice and posted two WM_TIMERs.
-        with_win32_app(|app| app.start_signal_poll(SIGNAL_POLL_MS));
+        // The first window speeds it up, since an app can also start without one.
+        with_win32_app(|app| app.start_signal_poll(SIGNAL_POLL_WINDOWLESS_MS));
         Win32App::event_loop();
     }
 
@@ -1013,6 +1014,7 @@ impl Cx {
         while let Some(op) = self.platform_ops.pop_front() {
             match op {
                 CxOsOp::CreateWindow(window_id) => {
+                    let is_minimized = self.is_minimize_queued(window_id);
                     let window = &mut self.windows[window_id];
                     let (create_position, create_inner_size) = window.create_geom();
                     let d3d11_window = D3d11Window::new(
@@ -1022,6 +1024,7 @@ impl Cx {
                         create_position,
                         &window.create_title,
                         window.is_fullscreen,
+                        is_minimized,
                         self.display_context.native_appearance,
                     );
                     let visuals = window.window_visuals();

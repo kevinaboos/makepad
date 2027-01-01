@@ -404,7 +404,13 @@ pub fn define_macos_window_delegate() -> *const Class {
         cw.send_lost_focus_event();
     }
 
-    extern "C" fn window_did_miniaturize_change(_this: &Object, _: Sel, _: ObjcId) {
+    extern "C" fn window_did_miniaturize_change(this: &Object, sel: Sel, _: ObjcId) {
+        if sel == sel!(windowDidDeminiaturize:) {
+            let cw = get_cocoa_window(this);
+            if std::mem::take(&mut cw.is_fullscreen_pending) {
+                cw.maximize();
+            }
+        }
         MacosApp::do_callback(MacosEvent::WindowMiniaturizeChange);
     }
 

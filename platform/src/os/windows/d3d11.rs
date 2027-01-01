@@ -1907,6 +1907,7 @@ impl D3d11Window {
         position: Option<Vec2d>,
         title: &str,
         is_fullscreen: bool,
+        is_minimized: bool,
         native_appearance: Option<NativeAppearance>,
     ) -> D3d11Window {
         // create window, and then initialize it; this is needed because
@@ -1918,9 +1919,9 @@ impl D3d11Window {
             is_fullscreen,
             native_appearance,
         ));
-        win32_window.init(inner_size);
+        win32_window.init(inner_size, is_minimized);
         win32_window.set_ime_active(false);
-        let wg = win32_window.get_window_geom();
+        let wg = win32_window.last_window_geom.clone();
 
         let mut window = D3d11Window {
             first_draw: true,
@@ -1961,7 +1962,7 @@ impl D3d11Window {
             size,
             native_appearance,
         ));
-        win32_window.init(size);
+        win32_window.init(size, false);
 
         let wg = win32_window.get_window_geom();
 

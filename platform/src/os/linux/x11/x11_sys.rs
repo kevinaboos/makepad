@@ -36,6 +36,10 @@ pub const USSize: c_long = 1 << 1; // user-specified width, height
 pub const PPosition: c_long = 1 << 2; // program-specified position
 pub const PSize: c_long = 1 << 3; // program-specified size
 
+// XWMHints flag and value: a window that starts minimized
+pub const StateHint: c_long = 1 << 1;
+pub const IconicState: c_int = 3;
+
 pub const VisualIDMask: u32 = 1;
 
 pub const CurrentTime: u32 = 0;

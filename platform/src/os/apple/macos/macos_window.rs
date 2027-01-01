@@ -44,6 +44,8 @@ pub struct MacosWindow {
     // `None` if the focused widget doesn't tell us its text, or if that's a password.
     pub(crate) ime_text: Option<MacosImeText>,
     pub(crate) is_fullscreen: bool,
+    /// Whether this window started minimized and goes fullscreen once the user opens it.
+    pub(crate) is_fullscreen_pending: bool,
     pub(crate) is_popup: bool,
     pub(crate) macos_config: MacosWindowConfig,
     pub(crate) visual_effect_view: ObjcId,
@@ -106,6 +108,7 @@ impl MacosWindow {
             });
             MacosWindow {
                 is_fullscreen: false,
+                is_fullscreen_pending: false,
                 is_popup: false,
                 macos_config: MacosWindowConfig::default(),
                 visual_effect_view: nil,
@@ -284,6 +287,7 @@ impl MacosWindow {
         size: Vec2d,
         position: Option<Vec2d>,
         is_fullscreen: bool,
+        is_minimized: bool,
         macos_config: MacosWindowConfig,
     ) {
         self.macos_config = macos_config.normalized();
@@ -369,7 +373,8 @@ impl MacosWindow {
             // screen — GPU eval/test runs render their offscreen passes on
             // real Metal without flashing a window (the occlusion gate only
             // skips the WINDOW pass's present; child passes still render).
-            if std::env::var_os("MAKEPAD_HIDE_WINDOWS").is_none() {
+            // A window that starts minimized goes right to the Dock.
+            if std::env::var_os("MAKEPAD_HIDE_WINDOWS").is_none() && !is_minimized {
                 // A no-focus process (`--remote`, MAKEPAD_NO_FOCUS) shows the
                 // window without making it key or activating the app —
                 // see `macos_app::focus_allowed`.
@@ -420,7 +425,8 @@ impl MacosWindow {
             // We need AppKit's own layout of the traffic lights
             // from before fullscreen or a zoom can change it.
             self.capture_default_window_buttons();
-            if is_fullscreen {
+            self.is_fullscreen_pending = is_fullscreen && is_minimized;
+            if is_fullscreen && !is_minimized {
                 self.maximize();
             }
 
@@ -991,7 +997,7 @@ impl MacosWindow {
         WindowGeom {
             xr_is_presenting: false,
             is_topmost: self.is_topmost(),
-            is_fullscreen: self.is_fullscreen,
+            is_fullscreen: self.is_fullscreen || self.is_fullscreen_pending,
             can_fullscreen: false,
             inner_size: self.get_inner_size(),
             outer_size: self.get_outer_size(),
