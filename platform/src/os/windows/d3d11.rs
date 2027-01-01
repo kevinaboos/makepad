@@ -107,6 +107,26 @@ use crate::{
 use std::cell::Cell;
 
 impl Cx {
+    /// Frees what the GPU is done with: the records of replaced uploads, and the draw items of freed
+    /// draw lists. It does a limited amount once per `repaint_id`. While there's more to do, it keeps
+    /// the frame loop awake, whose ticks go on with it even if they paint nothing.
+    pub(crate) fn service_instance_retirements(&mut self) {
+        let completed = self
+            .textures
+            .1
+            .serials
+            .completed
+            .load(std::sync::atomic::Ordering::Acquire);
+        self.draw_lists.1.allocations.collect_for_frame(self.repaint_id, completed);
+        self.draw_lists.1.allocations.collect_backlog(self.repaint_id, completed, 8);
+        let pool = self.task_pool();
+        if self.draw_lists.retire_free_items(&pool, self.repaint_id, |os| {
+            std::mem::take(&mut os.inst_vbuf)
+        }) {
+            self.demo_time_repaint = true;
+        }
+    }
+
     fn render_view(
         &mut self,
         pass_id: DrawPassId,
@@ -149,26 +169,11 @@ impl Cx {
             self.publications.set_envelope(allowance / 4);
             crate::log!("retained-upload budgets: adapter_bytes={} process_allowance={} allocation_limit={} source={}", reported, self.memory_budget(), allowance / 4, if reported != 0 { "DXGI_adapter_budget" } else { "process_allowance_fallback" });
         }
-        self.draw_lists.1.allocations.collect_for_frame(
-            self.repaint_id,
-            self.textures
-                .1
-                .serials
-                .completed
-                .load(std::sync::atomic::Ordering::Acquire),
-        );
         let _phase = crate::thread::ui_hang::ui_phase_detail(
             crate::thread::UiPhase::DrawList,
             draw_list_id.index() as u32,
         );
-        if self
-            .draw_lists
-            .retire_free_items(&self.task_pool(), self.repaint_id, |os| {
-                std::mem::take(&mut os.inst_vbuf)
-            })
-        {
-            self.demo_time_repaint = true;
-        }
+        self.service_instance_retirements();
         // tad ugly otherwise the borrow checker locks 'self' and we can't recur
         let draw_order_len = self.draw_lists[draw_list_id].draw_item_order_len();
         // Exploded z-layer view: z is the call's nesting depth, not paint order.
@@ -973,6 +978,9 @@ impl Cx {
             // honours the same switch).
             if std::env::var_os("MAKEPAD_HIDE_WINDOWS").is_none() {
                 d3d11_window.win32_window.show();
+                if d3d11_window.is_activation_pending {
+                    d3d11_window.win32_window.activate();
+                }
             }
             d3d11_window.first_draw = false;
         }
@@ -1843,6 +1851,8 @@ pub struct D3d11Window {
     /// DPI factor the swap-chain buffers were last allocated for.
     pub alloc_dpi: f64,
     pub first_draw: bool,
+    /// Whether to bring the window to the front once its first present shows it.
+    pub is_activation_pending: bool,
     /// `None` between a device loss and the recovery driver rebuilding it. DXGI allows only
     /// one flip-model swap chain per HWND at a time, so the dead one has to be released
     /// before a replacement can be created against the same window.
@@ -1914,6 +1924,7 @@ impl D3d11Window {
 
         let mut window = D3d11Window {
             first_draw: true,
+            is_activation_pending: false,
             is_in_resize: false,
             window_id,
             alloc_size: wg.inner_size,
@@ -1956,6 +1967,7 @@ impl D3d11Window {
 
         let mut window = D3d11Window {
             first_draw: true,
+            is_activation_pending: false,
             is_in_resize: false,
             window_id,
             alloc_size: wg.inner_size,
@@ -2444,6 +2456,8 @@ impl Cx {
     /// live in `TextureFormat::Vec*`, geometry in `CxGeometry`, and shaders keep their compiled
     /// DXBC in the on-disk cache, so nothing here needs recompiling.
     pub(crate) fn d3d11_forget_gpu_resources(&mut self) {
+        // A query of the old device would never complete. The next poll makes a new one.
+        self.textures.1.d3d = None;
         for item in &mut self.textures.0.pool {
             let texture = &mut item.item;
             texture.os.forget_gpu_objects();

@@ -206,6 +206,8 @@ impl Widget for DesktopButton {
             // only a primary click/touch counts, so e.g. a right-click or the mouse's
             // back button over the close button doesn't close the window
             Hit::FingerDown(fe) if fe.is_primary_hit() => {
+                // So the user can go on typing where they were once the window is back.
+                cx.fingers.mark_press_as_keeping_key_focus(fe.digit_id);
                 cx.widget_action(uid, ButtonAction::Pressed(fe.modifiers));
                 self.animator_play(cx, ids!(hover.down));
             }

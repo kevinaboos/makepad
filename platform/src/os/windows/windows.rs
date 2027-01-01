@@ -861,10 +861,16 @@ impl Cx {
             .and_then(|scope| d3d11_windows.iter().find(|window| window.window_id == scope))
             .map_or(0.0, |window| window.refresh_period);
         self.compute_pass_repaint_order(&mut passes_todo, time_now, frame_interval);
-        if !self.textures.1.retired.is_empty() {
+        // The records of replaced uploads wait for the GPU, too, and pile up with every redraw otherwise.
+        if !self.textures.1.retired.is_empty()
+            || self.draw_lists.has_pending_instance_retirements()
+        {
             self.poll_texture_lifetimes();
         }
         self.repaint_id += 1;
+        if passes_todo.is_empty() {
+            self.service_instance_retirements();
+        }
         let pass_time = self.pass_time(time_now);
         let scope = self.os.link_scope;
         // Which windows have a beat of their own. Only those are held back during
@@ -980,7 +986,10 @@ impl Cx {
 
         // Poll for new events and state updates
         let mut events = Vec::new();
+        let has_open_window = self.has_open_window();
         if let Some(game_input) = &mut self.os.windows_game_input {
+            // Without a window, looking for controllers would take more CPU time than everything else we do.
+            game_input.set_discovery_paused(!has_open_window);
             game_input.poll(|event| {
                 events.push(event);
             });
@@ -1114,9 +1123,11 @@ impl Cx {
                     if let Some(window) =
                         d3d11_windows.iter_mut().find(|w| w.window_id == window_id)
                     {
-                        // A window not revealed yet gets shown and focused by its first present.
                         let is_hidden_run = std::env::var_os("MAKEPAD_HIDE_WINDOWS").is_some();
-                        if !window.first_draw && !is_hidden_run {
+                        if window.first_draw {
+                            // Its first present shows it, and then activates it too.
+                            window.is_activation_pending = true;
+                        } else if !is_hidden_run {
                             window.win32_window.activate();
                         }
                     }

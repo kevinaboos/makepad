@@ -81,7 +81,7 @@ use {
                         CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect,
                         GetWindowLongPtrW, GetWindowRect, MoveWindow, PostMessageW,
                         SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos,
-                        ShowWindow,
+                        GetForegroundWindow, ShowWindow,
                         CW_USEDEFAULT, GWLP_USERDATA, GWL_EXSTYLE, GWL_STYLE, HTBOTTOM,
                         HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT,
                         HTSYSMENU, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_NOTOPMOST, HWND_TOPMOST,
@@ -151,8 +151,9 @@ unsafe fn SetWindowCompositionAttribute(
 // line rather than on top of it.
 const CFS_EXCLUDE: u32 = 0x0080;
 
-// The vendored `windows` bindings lack this constant too.
+// The vendored `windows` bindings lack these constants too.
 const WM_SETCURSOR: u32 = 0x0020;
+const WM_NCACTIVATE: u32 = 0x0086;
 
 // Nor do they have `GetCapture`; bind it the same way as the shims above.
 #[inline]
@@ -189,6 +190,13 @@ unsafe fn SetWindowTextW(hwnd: HWND, lpstring: PCWSTR) -> windows_core::BOOL {
 unsafe fn SetForegroundWindow(hwnd: HWND) -> windows_core::BOOL {
     windows_core::link!("user32.dll" "system" fn SetForegroundWindow(hwnd : HWND) -> windows_core::BOOL);
     unsafe { SetForegroundWindow(hwnd) }
+}
+
+// Nor is this one.
+#[inline]
+unsafe fn RevokeDragDrop(hwnd: HWND) -> windows_core::HRESULT {
+    windows_core::link!("ole32.dll" "system" fn RevokeDragDrop(hwnd : HWND) -> windows_core::HRESULT);
+    unsafe { RevokeDragDrop(hwnd) }
 }
 
 /*
@@ -824,11 +832,16 @@ impl Win32Window {
 
         let window = &mut (*(user_data as *mut Win32Window));
         match msg {
-            WM_ACTIVATE => {
-                // Both WA_ACTIVE and WA_CLICKACTIVE mean the window was activated.
-                if wparam.0 & 0xffff != WA_INACTIVE as usize {
+            WM_NCACTIVATE => {
+                // WM_ACTIVATE also comes when the window opens behind another app's, and then not
+                // again once it's in front. So this is what tells us that the user is in it.
+                if wparam.0 & 0xffff != 0 && GetForegroundWindow() == hwnd {
                     window.do_callback(Win32Event::WindowGotFocus(window.window_id));
-                } else {
+                }
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            }
+            WM_ACTIVATE => {
+                if wparam.0 & 0xffff == WA_INACTIVE as usize {
                     if window.is_popup {
                         // While close_window() tears this popup down, a focus-loss dismissal
                         // would duplicate the one the closer already reported.
@@ -1282,6 +1295,10 @@ impl Win32Window {
                 }
             }
             WM_DESTROY => {
+                if !window.is_popup {
+                    // Windows would keep the drop target from `new` forever.
+                    let _ = RevokeDragDrop(hwnd);
+                }
                 // window actively destroyed
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 window.do_callback(Win32Event::WindowClosed(WindowClosedEvent {

@@ -740,8 +740,9 @@ impl WindowHandle {
                 cx.platform_ops.push_back(CxOsOp::CreateWindow(window_id));
             }
             // A new window shows with focus, but stricter desktops only let it take focus with the token,
-            // and macOS only shows it in front of other apps once ours is the active one.
-            if activation_token.is_none() && !cfg!(target_os = "macos") {
+            // Windows may open it behind other apps' windows unless we ask, and macOS only shows it
+            // in front of other apps once ours is the active one.
+            if activation_token.is_none() && !cfg!(any(target_os = "windows", target_os = "macos")) {
                 return;
             }
         }
