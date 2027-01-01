@@ -558,6 +558,12 @@ pub struct ScriptWindowHandle {
     pub inner_size: Option<Vec2d>,
     #[live]
     pub position: Option<Vec2d>,
+    /// What the script's `inner_size` was when it was last applied.
+    #[rust]
+    applied_inner_size: Option<Vec2d>,
+    /// What the script's `position` was when it was last applied.
+    #[rust]
+    applied_position: Option<Vec2d>,
     #[live]
     pub kind_id: usize,
     #[live]
@@ -608,12 +614,16 @@ impl ScriptHook for ScriptWindowHandle {
         if !self.app_id.is_empty() {
             cx.windows[window_id].create_app_id = self.app_id.clone();
         }
-        if self.inner_size.is_some() {
+        // Applying the same script again keeps what the app itself passed to `configure_window` since,
+        // e.g., the size that the user last gave a window that isn't open right now.
+        if self.inner_size.is_some() && self.inner_size != self.applied_inner_size {
             cx.windows[window_id].create_inner_size = self.inner_size;
         }
-        if self.position.is_some() {
+        if self.position.is_some() && self.position != self.applied_position {
             cx.windows[window_id].create_position = self.position;
         }
+        self.applied_inner_size = self.inner_size;
+        self.applied_position = self.position;
         cx.windows[window_id].kind_id = self.kind_id;
         if self.dpi_override.is_some() {
             cx.windows[window_id].dpi_override = self.dpi_override;
@@ -1500,6 +1510,8 @@ mod tests {
                 app_id: "floating-panel".to_string(),
                 inner_size: Some(dvec2(320.0, 80.0)),
                 position: Some(dvec2(40.0, 50.0)),
+                applied_inner_size: None,
+                applied_position: None,
                 kind_id: 7,
                 dpi_override: Some(2.0),
                 topmost: false,
