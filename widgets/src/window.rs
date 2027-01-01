@@ -490,6 +490,8 @@ pub struct DrawSsaaResolve {
 
 /// The space between an `Overlay` caption label's title and anything else in the caption bar.
 const CAPTION_TITLE_SPACING: f64 = 6.0;
+/// How high a caption bar is when it centers the traffic lights, as of macOS 27.
+const DEFAULT_MACOS_CAPTION_BAR_HEIGHT: f64 = 32.0;
 
 /// How an `Overlay` caption label's title was last laid out, so we only redo that after something changes.
 #[derive(Clone, Debug, PartialEq)]
@@ -954,7 +956,9 @@ impl Window {
         let height = self
             .window
             .caption_bar_height_override
-            .or(self.system_caption_bar_height);
+            .or(self.system_caption_bar_height)
+            // A window that starts out in fullscreen has no traffic lights to size the bar around yet.
+            .or_else(|| matches!(cx.os_type(), OsType::Macos).then_some(DEFAULT_MACOS_CAPTION_BAR_HEIGHT));
         if let Some(h) = height {
             let caption_bar = self.view(cx, ids!(caption_bar));
             if let Some(mut bar) = caption_bar.borrow_mut() {
