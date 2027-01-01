@@ -85,8 +85,8 @@ pub struct MacosWindow {
 struct DefaultWindowButtons {
     titlebar_width: f64,
     titlebar_height: f64,
-    /// The height of a caption bar that centers the buttons, i.e., `2 * top + height`.
-    caption_height: f64,
+    /// The bounding box of all three buttons, like `traffic_lights_geom()` returns it.
+    lights: Rect,
     origins: [NSPoint; 3],
 }
 
@@ -777,6 +777,17 @@ impl MacosWindow {
     ///
     /// Returns `None` if any button is missing (e.g., borderless popup windows).
     pub fn traffic_lights_geom(&self) -> Option<Rect> {
+        // AppKit keeps the buttons in its own spot until it's done animating the window out of
+        // fullscreen, so we already report where we'll move them then, for the zoomed UI.
+        if let Some(default) = self.default_window_buttons
+            .filter(|_| self.is_exiting_fullscreen && !self.is_tab_bar_visible())
+        {
+            let content_view: ObjcId = unsafe { msg_send![self.window, contentView] };
+            let content_frame: NSRect = unsafe { msg_send![content_view, frame] };
+            let mut lights = default.lights;
+            lights.pos += self.window_buttons_shift(&default, content_frame.size.width);
+            return Some(lights);
+        }
         unsafe {
             let close: ObjcId = msg_send![self.window, standardWindowButton: 0u64];
             let miniaturize: ObjcId = msg_send![self.window, standardWindowButton: 1u64];
@@ -844,8 +855,6 @@ impl MacosWindow {
     /// Keeps the traffic lights centered in a caption bar that zooms with the UI.
     /// Returns whether that moved them from where we last reported them.
     pub fn position_window_buttons(&mut self) -> bool {
-        const NS_USER_INTERFACE_LAYOUT_DIRECTION_RIGHT_TO_LEFT: i64 = 1;
-
         if self.retired || self.is_fullscreen || self.is_exiting_fullscreen {
             return false;
         }
@@ -853,10 +862,7 @@ impl MacosWindow {
         if zoom == 1.0 && self.window_buttons_offset == 0.0 {
             return false;
         }
-        // AppKit's tab bar lives in the titlebar too,
-        // so we leave the titlebar's layout alone while that's shown.
-        let tab_group: ObjcId = unsafe { msg_send![self.window, tabGroup] };
-        if tab_group != nil && unsafe { msg_send![tab_group, isTabBarVisible] } {
+        if self.is_tab_bar_visible() {
             return false;
         }
         let container = self.get_titlebar_container();
@@ -865,33 +871,53 @@ impl MacosWindow {
         if container == nil {
             return false;
         }
-        // We stick to whole pixels so the buttons don't get drawn blurry.
-        let dpi = self.get_dpi_factor();
-        let offset = (default.caption_height * (zoom - 1.0) / 2.0 * dpi).round() / dpi;
         unsafe {
             let theme_frame: ObjcId = msg_send![container, superview];
             let theme_bounds: NSRect = msg_send![theme_frame, bounds];
             let mut titlebar_frame: NSRect = msg_send![container, frame];
-            titlebar_frame.size.height = default.titlebar_height + 2.0 * offset;
+            let shift = self.window_buttons_shift(&default, titlebar_frame.size.width);
+            titlebar_frame.size.height = default.titlebar_height + 2.0 * shift.y;
             titlebar_frame.origin.y = theme_bounds.size.height - titlebar_frame.size.height;
             let () = msg_send![container, setFrame: titlebar_frame];
-            // Right-to-left titlebars put the buttons on the right, so we move those left,
-            // from the right edge since that moves as the window gets resized.
-            let direction: i64 = msg_send![self.window, windowTitlebarLayoutDirection];
-            let x_offset = if direction == NS_USER_INTERFACE_LAYOUT_DIRECTION_RIGHT_TO_LEFT {
-                titlebar_frame.size.width - default.titlebar_width - offset
-            } else {
-                offset
-            };
             for (button, origin) in buttons.into_iter().zip(default.origins) {
-                let origin = NSPoint { x: origin.x + x_offset, y: origin.y + offset };
+                let origin = NSPoint { x: origin.x + shift.x, y: origin.y + shift.y };
                 let () = msg_send![button, setFrameOrigin: origin];
             }
+            self.window_buttons_offset = shift.y;
         }
-        self.window_buttons_offset = offset;
         self.last_window_geom.as_ref().is_some_and(|geom| {
             geom.window_chrome_buttons != self.traffic_lights_geom().unwrap_or_default()
         })
+    }
+
+    /// Whether AppKit's tab bar is shown, which lives in the titlebar too,
+    /// so we leave the titlebar's layout alone then.
+    fn is_tab_bar_visible(&self) -> bool {
+        unsafe {
+            let tab_group: ObjcId = msg_send![self.window, tabGroup];
+            tab_group != nil && msg_send![tab_group, isTabBarVisible]
+        }
+    }
+
+    /// How far right and down the traffic lights go from AppKit's own spot for the zoomed UI,
+    /// in a titlebar of the given width.
+    fn window_buttons_shift(&self, default: &DefaultWindowButtons, titlebar_width: f64) -> Vec2d {
+        const NS_USER_INTERFACE_LAYOUT_DIRECTION_RIGHT_TO_LEFT: i64 = 1;
+
+        // The height of a caption bar that centers the buttons.
+        let caption_height = default.lights.pos.y * 2.0 + default.lights.size.y;
+        // We stick to whole pixels so the buttons don't get drawn blurry.
+        let dpi = self.get_dpi_factor();
+        let offset = (caption_height * (self.get_window_buttons_zoom() - 1.0) / 2.0 * dpi).round() / dpi;
+        // Right-to-left titlebars put the buttons on the right, so we move those left,
+        // from the right edge since that moves as the window gets resized.
+        let direction: i64 = unsafe { msg_send![self.window, windowTitlebarLayoutDirection] };
+        let x = if direction == NS_USER_INTERFACE_LAYOUT_DIRECTION_RIGHT_TO_LEFT {
+            titlebar_width - default.titlebar_width - offset
+        } else {
+            offset
+        };
+        Vec2d { x, y: offset }
     }
 
     /// How much bigger the UI is drawn than AppKit's titlebar, or 1 if it's not zoomed in.
@@ -920,7 +946,7 @@ impl MacosWindow {
             self.default_window_buttons = Some(DefaultWindowButtons {
                 titlebar_width: titlebar_frame.size.width,
                 titlebar_height: titlebar_frame.size.height,
-                caption_height: lights.pos.y * 2.0 + lights.size.y,
+                lights,
                 origins: buttons.map(|button| {
                     let frame: NSRect = unsafe { msg_send![button, frame] };
                     frame.origin
