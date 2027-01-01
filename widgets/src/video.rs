@@ -578,6 +578,12 @@ pub struct Video {
 }
 
 impl ScriptHook for Video {
+    fn on_before_new(&mut self, _vm: &mut ScriptVm) {
+        // `on_after_apply` runs before `on_after_new` and may already start preparing the
+        // playback. We recognize its events by this id, so the id must exist before that.
+        self.id = LiveId::unique();
+    }
+
     fn on_after_new(&mut self, vm: &mut ScriptVm) {
         vm.with_cx_mut(|cx| {
             self.init_video_texture(cx);
@@ -1288,7 +1294,6 @@ impl Video {
     }
 
     fn init_video_texture(&mut self, cx: &mut Cx) {
-        self.id = LiveId::unique();
         self.ensure_primary_texture(cx);
 
         #[cfg(target_os = "android")]
