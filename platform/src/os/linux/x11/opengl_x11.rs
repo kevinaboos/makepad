@@ -351,6 +351,7 @@ impl OpenglWindow {
         title: &str,
         app_id: &str,
         is_fullscreen: bool,
+        is_minimized: bool,
         native_appearance: NativeAppearance,
     ) -> OpenglWindow {
         // Checked "downcast" of the EGL platform display to a X11 display.
@@ -399,6 +400,7 @@ impl OpenglWindow {
             inner_size,
             position,
             is_fullscreen,
+            is_minimized,
             visual_info,
             custom_window_chrome,
             native_appearance,

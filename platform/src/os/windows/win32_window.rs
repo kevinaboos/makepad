@@ -93,7 +93,7 @@ use {
                         WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE,
                         WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_RBUTTONDOWN, WM_RBUTTONUP,
                         WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
-                        GetWindowPlacement, WINDOWPLACEMENT,
+                        GetWindowPlacement, WINDOWPLACEMENT, WINDOWPLACEMENT_FLAGS,
                         WS_BORDER, WS_CAPTION, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_ACCEPTFILES,
                         WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
                         WS_EX_WINDOWEDGE, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_THICKFRAME,
@@ -720,7 +720,7 @@ impl Win32Window {
     }
 
     // initialize GWLP_USERDATA and registration of global stuff, then set inner size
-    pub fn init(&mut self, size: Vec2d) {
+    pub fn init(&mut self, size: Vec2d, is_minimized: bool) {
         self.initializing = true;
         unsafe { SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, self as *const _ as isize) };
 
@@ -743,9 +743,15 @@ impl Win32Window {
         }
         if self.is_fullscreen {
             // It goes back to the size and position above once it's no longer maximized.
-            self.maximize();
+            if is_minimized {
+                self.minimize_to_maximized();
+            } else {
+                self.maximize();
+            }
         }
         self.last_window_geom = self.get_window_geom();
+        // While it's minimized, Windows doesn't say that it's maximized.
+        self.last_window_geom.is_fullscreen = self.is_fullscreen;
         self.initializing = false;
     }
 
@@ -1497,6 +1503,25 @@ impl Win32Window {
     pub fn minimize(&self) {
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_MINIMIZE);
+        }
+    }
+
+    /// Minimizes a new window that comes back maximized. Maximizing it first would show it for a moment.
+    /// `SetWindowPlacement` is not in the vendored bindings, so it is linked here.
+    fn minimize_to_maximized(&self) {
+        const WPF_RESTORETOMAXIMIZED: WINDOWPLACEMENT_FLAGS = WINDOWPLACEMENT_FLAGS(2);
+        const SW_SHOWMINIMIZED: u32 = 2;
+        windows_core::link!("user32.dll" "system" fn SetWindowPlacement(hwnd: HWND, lpwndpl: *const WINDOWPLACEMENT) -> crate::windows::core::BOOL);
+        let mut placement = WINDOWPLACEMENT {
+            length: mem::size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        unsafe {
+            if GetWindowPlacement(self.hwnd, &mut placement).is_ok() {
+                placement.flags = WPF_RESTORETOMAXIMIZED;
+                placement.showCmd = SW_SHOWMINIMIZED;
+                let _ = SetWindowPlacement(self.hwnd, &placement);
+            }
         }
     }
 

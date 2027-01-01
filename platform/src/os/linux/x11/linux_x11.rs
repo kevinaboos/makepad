@@ -515,6 +515,7 @@ impl X11Cx {
             match op {
                 CxOsOp::CreateWindow(window_id) => {
                     let gl_cx = cx.os.opengl_cx.as_ref().unwrap();
+                    let is_minimized = cx.is_minimize_queued(window_id);
                     let window = &cx.windows[window_id];
                     let (create_position, create_inner_size) = window.create_geom();
                     let opengl_window = OpenglWindow::new(
@@ -525,6 +526,7 @@ impl X11Cx {
                         &window.create_title,
                         &window.create_app_id,
                         window.is_fullscreen,
+                        is_minimized,
                         cx.display_context.native_appearance.unwrap_or_default(),
                     );
                     let window = &mut cx.windows[window_id];

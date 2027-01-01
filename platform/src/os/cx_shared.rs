@@ -112,6 +112,14 @@ impl Cx {
         self.windows[window_id].is_created = true;
     }
 
+    /// Whether the app wants this window minimized as soon as it's created, so it shouldn't show up first.
+    #[allow(dead_code)]
+    pub(crate) fn is_minimize_queued(&self, window_id: crate::window::WindowId) -> bool {
+        self.platform_ops
+            .iter()
+            .any(|op| matches!(op, crate::cx_api::CxOsOp::MinimizeWindow(id) if *id == window_id))
+    }
+
     /// When the soonest `time_fps` frame is due, in the clock the backend gives
     /// `compute_pass_repaint_order`, for a loop that paints as soon as it wakes.
     #[allow(dead_code)]

@@ -204,13 +204,14 @@ impl MetalWindow {
         position: Option<Vec2d>,
         title: &str,
         is_fullscreen: bool,
+        is_minimized: bool,
         macos_config: MacosWindowConfig,
     ) -> MetalWindow {
         let ca_layer: ObjcId = unsafe { msg_send![class!(CAMetalLayer), new] };
 
         let mut cocoa_window = Box::new(MacosWindow::new(window_id, macos_config));
 
-        cocoa_window.init(title, inner_size, position, is_fullscreen, macos_config);
+        cocoa_window.init(title, inner_size, position, is_fullscreen, is_minimized, macos_config);
         unsafe {
             let () = msg_send![ca_layer, setDevice: metal_cx.device];
             let () = msg_send![ca_layer, setPixelFormat: MTLPixelFormat::BGRA8Unorm];
@@ -1905,6 +1906,7 @@ impl Cx {
                     if is_activation_queued {
                         activate_before_window_shows();
                     }
+                    let is_minimized = self.is_minimize_queued(window_id);
                     let window = &mut self.windows[window_id];
                     let (create_position, create_inner_size) = window.create_geom();
                     let mut metal_window = MetalWindow::new(
@@ -1914,6 +1916,7 @@ impl Cx {
                         create_position,
                         &window.create_title,
                         window.is_fullscreen,
+                        is_minimized,
                         window.macos,
                     );
                     let visuals = window.window_visuals();

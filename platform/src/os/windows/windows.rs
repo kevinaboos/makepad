@@ -1014,6 +1014,7 @@ impl Cx {
         while let Some(op) = self.platform_ops.pop_front() {
             match op {
                 CxOsOp::CreateWindow(window_id) => {
+                    let is_minimized = self.is_minimize_queued(window_id);
                     let window = &mut self.windows[window_id];
                     let (create_position, create_inner_size) = window.create_geom();
                     let d3d11_window = D3d11Window::new(
@@ -1023,6 +1024,7 @@ impl Cx {
                         create_position,
                         &window.create_title,
                         window.is_fullscreen,
+                        is_minimized,
                         self.display_context.native_appearance,
                     );
                     let visuals = window.window_visuals();
