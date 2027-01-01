@@ -357,6 +357,8 @@ pub struct MacosApp {
     /// Our windows' key status changes in AppKit's order, for whether the app is active. Some come
     /// while our callback is busy, which drops their focus events, so we can't count on those.
     pub(crate) window_focus_changes: Vec<(WindowId, bool)>,
+    /// The window that got the focus while a busy callback dropped its `WindowGotFocus`.
+    pub(crate) missed_window_focus: Option<WindowId>,
 
     pub cursors: HashMap<MouseCursor, ObjcId>,
     pub current_cursor: MouseCursor,
@@ -447,6 +449,7 @@ impl MacosApp {
                 dev_launch_dir: None,
                 launch_finished: None,
                 window_focus_changes: Vec::new(),
+                missed_window_focus: None,
                 //current_ns_event: None,
                 menu_command_fired: false,
             }
@@ -507,8 +510,15 @@ impl MacosApp {
 
     pub fn note_window_focus(&mut self, window_id: WindowId, has_focus: bool) {
         self.window_focus_changes.push((window_id, has_focus));
-        // A busy callback drops the focus event that would apply this, so the next beat does.
-        if self.event_callback.is_none() {
+        // A busy callback drops the focus event that would apply this, e.g., when we open or restore
+        // the window ourselves, so the next beat does.
+        let is_busy = self.event_callback.is_none();
+        if has_focus {
+            self.missed_window_focus = is_busy.then_some(window_id);
+        } else if self.missed_window_focus == Some(window_id) {
+            self.missed_window_focus = None;
+        }
+        if is_busy {
             SignalToUI::set_internal_signal();
         }
     }

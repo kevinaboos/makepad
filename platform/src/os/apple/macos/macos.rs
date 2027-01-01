@@ -1200,6 +1200,9 @@ impl Cx {
                     let ui_signal = SignalToUI::check_and_clear_ui_signal();
                     if internal_signal || ui_signal {
                         self.handle_termination_signal();
+                        if let Some(window_id) = with_macos_app(|app| app.missed_window_focus.take()) {
+                            self.call_event_handler(&Event::WindowGotFocus(window_id));
+                        }
                         self.apply_window_focus_changes();
                         self.flush_app_active_change();
                         self.handle_media_signals();
@@ -2709,6 +2712,7 @@ impl CxOsApi for Cx {
                 // AppKit's delegate callback is synchronous and bridge input
                 // runs inside our event callback, where the delegate cannot
                 // re-enter it. Deliver the focus transition once here.
+                with_macos_app(|app| app.missed_window_focus = None);
                 self.call_event_handler(&Event::WindowGotFocus(window_id));
                 self.apply_window_focus_changes();
             }
