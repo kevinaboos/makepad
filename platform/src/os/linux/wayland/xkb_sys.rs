@@ -404,6 +404,20 @@ extern "C" {
     // Key repeat
     pub fn xkb_keymap_key_repeats(keymap: *mut xkb_keymap, key: xkb_keycode_t) -> c_int;
 
+    // The keysyms of a key in a given layout and shift level
+    pub fn xkb_keymap_key_get_syms_by_level(
+        keymap: *mut xkb_keymap,
+        key: xkb_keycode_t,
+        layout: xkb_layout_index_t,
+        level: xkb_level_index_t,
+        syms_out: *mut *const xkb_keysym_t,
+    ) -> c_int;
+
+    pub fn xkb_state_key_get_layout(
+        state: *mut xkb_state,
+        key: xkb_keycode_t,
+    ) -> xkb_layout_index_t;
+
     // Get keymap from state
     pub fn xkb_state_get_keymap(state: *mut xkb_state) -> *mut xkb_keymap;
 
@@ -468,8 +482,70 @@ pub const LED_NAME_CAPS: &'static [u8] = b"Caps Lock\0";
 pub const LED_NAME_NUM: &'static [u8] = b"Num Lock\0";
 pub const LED_NAME_SCROLL: &'static [u8] = b"Scroll Lock\0";
 
-// Helper function to convert XKB keysyms to Makepad KeyCodes
-// This follows the same pattern as the X11 implementation
+/// Converts a pressed key to the Makepad `KeyCode` that shortcuts are matched against.
+/// Wayland and X11 both use this, because their keycodes and keysyms are the same.
+///
+/// * `keysym`: what the key types right now, with the current layout and modifiers.
+///   If this has a `KeyCode`, then that's the result.
+/// * `layout`: the index of the current layout.
+/// * `keysym_at(keycode, layout, level)`: what any key types in a layout at a shift level,
+///   or 0 if that doesn't exist.
+///
+/// Many keysyms don't have a `KeyCode`. The key is then named after something else that it types:
+/// * With other modifiers, e.g., `_` is on the `-` key, and `à` is on the `0` key
+///   of a French keyboard.
+/// * If the current layout has no Latin letters, like a Cyrillic or Greek one,
+///   in the first of the user's layouts that has them, or else on a US keyboard.
+pub fn key_to_makepad_keycode(
+    keycode: u32,
+    keysym: xkb_keysym_t,
+    layout: u32,
+    keysym_at: impl Fn(u32, u32, u32) -> xkb_keysym_t,
+) -> crate::event::keyboard::KeyCode {
+    use crate::event::keyboard::KeyCode;
+
+    // There are at most four layouts.
+    const LAYOUTS: std::ops::Range<u32> = 0..4;
+    // Without modifiers, with Shift, with AltGr, and with both.
+    const LEVELS: std::ops::Range<u32> = 0..4;
+    // From the key that is Q on a US keyboard to the one that is M.
+    const LETTER_KEYS: std::ops::RangeInclusive<u32> = 24..=58;
+
+    let key_code = xkb_keysym_to_keycode(keysym);
+    if key_code != KeyCode::Unknown {
+        return key_code;
+    }
+    // Some layouts without Latin letters do have a stray one, but not an A.
+    let has_latin_letters =
+        |layout: &u32| LETTER_KEYS.into_iter().any(|key| keysym_at(key, *layout, 0) == XKB_KEY_a);
+    match std::iter::once(layout).chain(LAYOUTS).find(has_latin_letters) {
+        Some(layout) => LEVELS
+            .map(|level| xkb_keysym_to_keycode(keysym_at(keycode, layout, level)))
+            .find(|&key_code| key_code != KeyCode::Unknown)
+            .unwrap_or(KeyCode::Unknown),
+        None => us_keyboard_keycode(keycode),
+    }
+}
+
+/// Returns the `KeyCode` of the letter, digit or sign that a key types on a US keyboard.
+fn us_keyboard_keycode(keycode: u32) -> crate::event::keyboard::KeyCode {
+    use crate::event::keyboard::KeyCode::{self, *};
+
+    // Each row of keys, with the keycode of its first key.
+    const ROWS: [(u32, &[KeyCode]); 4] = [
+        (10, &[Key1, Key2, Key3, Key4, Key5, Key6, Key7, Key8, Key9, Key0, Minus, Equals]),
+        (24, &[KeyQ, KeyW, KeyE, KeyR, KeyT, KeyY, KeyU, KeyI, KeyO, KeyP, LBracket, RBracket]),
+        (38, &[KeyA, KeyS, KeyD, KeyF, KeyG, KeyH, KeyJ, KeyK, KeyL, Semicolon, Quote, Backtick]),
+        (51, &[Backslash, KeyZ, KeyX, KeyC, KeyV, KeyB, KeyN, KeyM, Comma, Period, Slash]),
+    ];
+    ROWS.iter()
+        .find_map(|(first, row)| row.get(keycode.checked_sub(*first)? as usize))
+        .copied()
+        .unwrap_or(Unknown)
+}
+
+/// Converts a keysym to its Makepad `KeyCode`, or to `Unknown` if it doesn't have one.
+/// Use [`key_to_makepad_keycode()`] for a key that was pressed or released.
 pub fn xkb_keysym_to_keycode(keysym: xkb_keysym_t) -> crate::event::keyboard::KeyCode {
     use crate::event::keyboard::KeyCode;
 
@@ -825,8 +901,19 @@ impl XkbState {
 
     /// Convert a keycode to Makepad KeyCode using the current state
     pub fn keycode_to_makepad_keycode(&self, keycode: u32) -> crate::event::keyboard::KeyCode {
-        let keysym = self.key_get_one_sym(keycode);
-        xkb_keysym_to_keycode(keysym)
+        let keymap = unsafe { xkb_state_get_keymap(self.ptr) };
+        let layout = unsafe { xkb_state_key_get_layout(self.ptr, keycode) };
+        key_to_makepad_keycode(
+            keycode,
+            self.key_get_one_sym(keycode),
+            layout,
+            |keycode, layout, level| unsafe {
+                let mut syms = ptr::null();
+                let count =
+                    xkb_keymap_key_get_syms_by_level(keymap, keycode, layout, level, &mut syms);
+                if count > 0 { *syms } else { XKB_KEY_NoSymbol }
+            },
+        )
     }
 
     /// Get the raw pointer (for internal use)
@@ -1166,3 +1253,78 @@ match compose.feed(keysym) {
     }
 }
 */
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::event::keyboard::KeyCode;
+
+    /// The keys of a layout: their keycode, and what they type without Shift and with it.
+    type Layout = &'static [(u32, [xkb_keysym_t; 2])];
+
+    // Named after what these keys type on a US keyboard.
+    const DIGIT_0: u32 = 19;
+    const MINUS: u32 = 20;
+    const EQUALS: u32 = 21;
+    const Q: u32 = 24;
+    const Y: u32 = 29;
+    const A: u32 = 38;
+    const C: u32 = 54;
+
+    const US: Layout = &[
+        (DIGIT_0, [XKB_KEY_0, XKB_KEY_parenright]),
+        (MINUS, [XKB_KEY_minus, XKB_KEY_underscore]),
+        (EQUALS, [XKB_KEY_equal, XKB_KEY_plus]),
+        (Y, [XKB_KEY_y, XKB_KEY_Y]),
+        (A, [XKB_KEY_a, XKB_KEY_A]),
+        (C, [XKB_KEY_c, XKB_KEY_C]),
+    ];
+    const FRENCH: Layout = &[
+        (DIGIT_0, [0xe0, XKB_KEY_0]), // à
+        (Q, [XKB_KEY_a, XKB_KEY_A]),
+    ];
+    const GERMAN: Layout = &[
+        (EQUALS, [0xfe51, 0xfe50]), // dead accents
+        (Y, [XKB_KEY_z, XKB_KEY_Z]),
+        (A, [XKB_KEY_a, XKB_KEY_A]),
+    ];
+    const RUSSIAN: Layout = &[
+        (EQUALS, [XKB_KEY_equal, XKB_KEY_plus]),
+        (Y, [0x6ce, 0x6ee]), // н
+        (C, [0x6d3, 0x6f3]), // с
+    ];
+
+    /// Presses a key while the first one of these layouts is the current one.
+    fn press(layouts: &[Layout], keycode: u32, shift: bool) -> KeyCode {
+        let keysym_at = |keycode, layout, level| {
+            layouts
+                .get(layout as usize)
+                .and_then(|keys| keys.iter().find(|(key, _)| *key == keycode))
+                .and_then(|(_, keysyms)| keysyms.get(level as usize))
+                .map_or(XKB_KEY_NoSymbol, |keysym| *keysym)
+        };
+        let keysym = keysym_at(keycode, 0u32, shift as u32);
+        key_to_makepad_keycode(keycode, keysym, 0, keysym_at)
+    }
+
+    #[test]
+    fn shift_does_not_hide_a_key() {
+        assert_eq!(press(&[US], MINUS, true), KeyCode::Minus);
+        assert_eq!(press(&[US], DIGIT_0, true), KeyCode::Key0);
+        assert_eq!(press(&[FRENCH], DIGIT_0, false), KeyCode::Key0);
+    }
+
+    #[test]
+    fn letters_without_latin_ones_use_another_layout() {
+        assert_eq!(press(&[RUSSIAN], C, false), KeyCode::KeyC);
+        assert_eq!(press(&[RUSSIAN], Y, false), KeyCode::KeyY);
+        assert_eq!(press(&[RUSSIAN, GERMAN, US], Y, false), KeyCode::KeyZ);
+        assert_eq!(press(&[RUSSIAN], EQUALS, true), KeyCode::Equals);
+    }
+
+    #[test]
+    fn keys_of_latin_layouts_are_not_named_by_position() {
+        assert_eq!(press(&[GERMAN], Y, false), KeyCode::KeyZ);
+        assert_eq!(press(&[GERMAN, US], EQUALS, false), KeyCode::Unknown);
+    }
+}
