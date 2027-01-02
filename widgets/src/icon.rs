@@ -82,12 +82,22 @@ pub struct Icon {
     walk: Walk,
     #[layout]
     layout: Layout,
+    /// Whether we're left out if the rest of our row doesn't have enough room for us.
+    #[live]
+    is_optional: bool,
 }
 
 impl Widget for Icon {
     fn handle_event(&mut self, _cx: &mut Cx, _event: &Event, _scope: &mut Scope) {}
 
     fn draw_walk(&mut self, cx: &mut Cx2d, _scope: &mut Scope, walk: Walk) -> DrawStep {
+        if self.is_optional {
+            let icon_width = cx.peek_walk_turtle(self.icon_walk).size.x + self.icon_walk.margin.width();
+            if !cx.has_room_in_row(icon_width + self.layout.padding.width() + walk.margin.width()) {
+                self.draw_bg.draw_vars.area = Area::Empty;
+                return DrawStep::done();
+            }
+        }
         self.draw_bg.begin(cx, walk, self.layout);
         self.draw_icon.draw_walk(cx, self.icon_walk);
         self.draw_bg.end(cx);

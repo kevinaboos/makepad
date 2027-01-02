@@ -1329,6 +1329,21 @@ impl TextInput {
                 }
             }
         }
+        // A `Fit` height always leaves room for the first line, even if that exceeds its maximum,
+        // e.g., within a dialog that has to scroll because the window is so low.
+        if self.walk.height.is_fit() {
+            let first_row = &self.laidout_text.as_ref().unwrap().rows[0];
+            let first_row_end = (first_row.origin_in_lpxs.y - first_row.descender_in_lpxs)
+                * self.draw_text.font_scale;
+            let min_height = first_row_end as f64 + self.layout.padding.height();
+            if cx.turtle().height() < min_height {
+                cx.turtle_mut().set_height(min_height);
+                // The turtle has already been clipped to its maximum height.
+                let clip_index = cx.get_turtle_align_range().start;
+                let rect = cx.turtle().rect();
+                cx.update_clip_rect_at(clip_index, rect);
+            }
+        }
         let inner_rect = cx.turtle().inner_rect();
         let height = inner_rect.size.y;
         let width = inner_rect.size.x;

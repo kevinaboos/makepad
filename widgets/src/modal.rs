@@ -208,9 +208,13 @@ impl Widget for Modal {
         if self.is_open {
             let content = self.view.widget(cx, ids!(content));
             let mut content_walk = content.walk(cx);
-            if let (true, Size::Fill { min, .. }) = (self.keyboard_resize, content_walk.height) {
-                let height = cx.turtle().inner_rect().size.y - content_walk.margin.height();
-                shrinkable_height = (height - min.unwrap_or(0.0)).max(0.0);
+            let height = cx.turtle().inner_rect().size.y - content_walk.margin.height();
+            if let Size::Fill { min, .. } = &mut content_walk.height {
+                // In a window that's lower than this minimum, our content scrolls (if it can) instead of getting cut off.
+                *min = min.map(|min| min.min(height));
+                if self.keyboard_resize {
+                    shrinkable_height = (height - min.unwrap_or(0.0)).max(0.0);
+                }
             }
             let shrunk_height = shrinkable_height.min(keyboard_shift);
             content_walk.margin.bottom += shrunk_height;

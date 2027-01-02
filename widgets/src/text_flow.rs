@@ -849,6 +849,9 @@ pub struct TextFlow {
     /// A `Fit` width with a maximum wraps text there, and then shrinks to the widest line, like a label's.
     #[walk]
     pub walk: Walk,
+    /// The most that the left and the right padding can each take, like a view's.
+    #[live]
+    pub max_side_padding: Option<FitBound>,
     /// Whether we shrink to our content once it's drawn, since we lay it out in our maximum width first.
     #[rust]
     is_shrinking_to_content: bool,
@@ -1825,7 +1828,9 @@ impl Widget for TextFlow {
 impl TextFlow {
     pub fn begin(&mut self, cx: &mut Cx2d, walk: Walk) {
         let max_fit_width = if walk.width.is_fit() { cx.walk_max_width(walk) } else { None };
-        cx.begin_turtle(walk, self.layout);
+        let mut layout = self.layout;
+        cx.limit_side_padding(&mut layout.padding, self.max_side_padding);
+        cx.begin_turtle(walk, layout);
         self.is_shrinking_to_content = max_fit_width.is_some();
         self.filling_boxes.clear();
         if let Some(max_fit_width) = max_fit_width {

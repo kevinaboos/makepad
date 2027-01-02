@@ -81,6 +81,13 @@ pub struct View {
 
     #[layout]
     pub layout: Layout,
+    /// The most that the left and the right padding can each take, e.g., `"8%"` of our parent's
+    /// inner width, so that a narrow view keeps room for its content.
+    #[live]
+    pub max_side_padding: Option<FitBound>,
+    /// While we're narrower than this, our children go below each other, like with `flow: Down`.
+    #[live]
+    pub stack_below_width: f64,
 
     #[walk]
     pub walk: Walk,
@@ -1234,14 +1241,19 @@ impl Widget for View {
                 walk
             };
 
+            let mut layout = self.layout.with_scroll(scroll);
+            cx.limit_side_padding(&mut layout.padding, self.max_side_padding);
+            if self.stack_below_width > 0.0 && cx.peek_walk_turtle(walk).size.x < self.stack_below_width {
+                layout.flow = Flow::Down;
+            }
+
             if self.show_bg {
                 /*if let Some(image_texture) = &self.image_texture {
                     self.draw_bg.draw_vars.set_texture(0, image_texture);
                 }*/
-                self.draw_bg
-                    .begin(cx, walk, self.layout.with_scroll(scroll)); //.with_scale(2.0 / self.dpi_factor.unwrap_or(2.0)));
+                self.draw_bg.begin(cx, walk, layout); //.with_scale(2.0 / self.dpi_factor.unwrap_or(2.0)));
             } else {
-                cx.begin_turtle(walk, self.layout.with_scroll(scroll)); //.with_scale(2.0 / self.dpi_factor.unwrap_or(2.0)));
+                cx.begin_turtle(walk, layout); //.with_scale(2.0 / self.dpi_factor.unwrap_or(2.0)));
             }
         }
 

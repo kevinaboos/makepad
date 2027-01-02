@@ -4257,6 +4257,14 @@ impl<'a, 'b> Cx2d<'a, 'b> {
         bounds
     }
 
+    /// Limits the left and the right `padding` to at most `max` each, which can be relative to the current turtle's inner width.
+    pub fn limit_side_padding(&self, padding: &mut Inset, max: Option<FitBound>) {
+        if let Some(max) = max.and_then(|max| self.eval_fit_bound(max, Axis::Width, ResolveAt::BeforeBegin)) {
+            padding.left = padding.left.min(max.max(0.0));
+            padding.right = padding.right.min(max.max(0.0));
+        }
+    }
+
     pub fn walk_max_width(&self, walk: Walk) -> Option<f64> {
         self.content_bounds(&walk, Axis::Width, ResolveAt::BeforeBegin).max
     }
@@ -5301,6 +5309,13 @@ impl<'a, 'b> Cx2d<'a, 'b> {
         // Main-axis Fill is definite now, so transfer aspect to a Fit
         // cross axis through the ordinary foundation resolver.
         self.resolve_walk(walk, ResolveAt::BeforeBegin)
+    }
+
+    /// Returns whether the rest of the current row has room for a walk that's this wide, including its margins.
+    pub fn has_room_in_row(&self, outer_width: f64) -> bool {
+        let remaining = self.turtle().unused_inner_width_for_current_row() - self.turtle_next_walk_offset().x;
+        // There's always room if the current turtle's width is unknown.
+        remaining.is_nan() || outer_width <= remaining
     }
 
     fn walk_turtle_internal(&mut self, walk: Walk, align_list_start: usize) -> Rect {

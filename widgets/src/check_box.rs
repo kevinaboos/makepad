@@ -1,13 +1,14 @@
 use crate::{
     animator::{Animate, Animator, AnimatorAction, AnimatorImpl, Play},
     makepad_derive_widget::*,
-    makepad_draw::*,
+    makepad_draw::{text::layouter::LaidoutText, *},
     makepad_script::ScriptFnRef,
     widget::*,
     widget_async::{CxWidgetToScriptCallExt, ScriptAsyncResult},
 };
 
 use crate::makepad_draw::DrawSvg;
+use std::rc::Rc;
 
 script_mod! {
     use mod.prelude.widgets_internal.*
@@ -497,6 +498,43 @@ impl CheckBox {
     }
 }
 
+/// Returns the room that's left for a `Fit` label after what's before it, like an icon, within our width or max width.
+pub(crate) fn room_for_label(cx: &Cx2d, label_walk: Walk) -> Option<f64> {
+    if !label_walk.width.is_fit() {
+        return None;
+    }
+    let turtle = cx.turtle();
+    let width = Some(turtle.width())
+        .filter(|width| !width.is_nan())
+        .or_else(|| cx.current_turtle_max_width())?;
+    let label_x = turtle.pos().x + cx.turtle_next_walk_offset().x + label_walk.margin.left;
+    Some(turtle.origin().x + width - turtle.padding().right - label_x - label_walk.margin.right)
+}
+
+/// Lays out a widget's label in just the room that's left for it, if it's `Fit` within a known width.
+///
+/// DrawText would wrap such a label at our whole inner width (or nowhere, while we're Fit).
+pub(crate) fn lay_out_label_in_room(
+    cx: &mut Cx2d,
+    draw_text: &mut DrawText,
+    label_walk: Walk,
+    label_align: Align,
+    wrap: bool,
+    text: &str,
+) -> Option<Rc<LaidoutText>> {
+    let label_room = room_for_label(cx, label_walk)?;
+    let max_width_in_lpxs = label_room.max(0.0) as f32 / draw_text.font_scale.max(0.0001);
+    Some(draw_text.layout(
+        cx,
+        0.0,
+        0.0,
+        Some(max_width_in_lpxs),
+        wrap,
+        label_align,
+        text,
+    ))
+}
+
 /// Draws a check box's or radio button's label beside its mark, ends its `draw_bg`,
 /// and then lines the mark up with the label's first line.
 pub(crate) fn draw_label_beside_mark(
@@ -507,43 +545,27 @@ pub(crate) fn draw_label_beside_mark(
     label_align: Align,
     text: &str,
 ) {
-    // DrawText would wrap a Fit label at our whole inner width (or nowhere, while we're Fit),
-    // so we give it just the room left after the mark and icon, within our width or max width.
-    let label_room = label_walk.width.is_fit().then(|| {
-        let turtle = cx.turtle();
-        let width = Some(turtle.width())
-            .filter(|width| !width.is_nan())
-            .or_else(|| cx.current_turtle_max_width())?;
-        let label_x = turtle.pos().x + cx.turtle_next_walk_offset().x + label_walk.margin.left;
-        Some(turtle.origin().x + width - turtle.padding().right - label_x - label_walk.margin.right)
-    }).flatten();
-    let laid_out_label = if let Some(label_room) = label_room {
-        let wrap = matches!(cx.turtle().layout().flow, Flow::Right { wrap: true, .. });
-        let max_width_in_lpxs = label_room.max(0.0) as f32 / draw_text.font_scale.max(0.0001);
-        let laid_out_text = draw_text.layout(
-            cx,
-            0.0,
-            0.0,
-            Some(max_width_in_lpxs),
-            wrap,
-            label_align,
-            text,
-        );
-        let label_rect = draw_text.draw_walk_laidout(cx, label_walk, &laid_out_text);
-        Some((laid_out_text, label_rect))
+    let wrap = matches!(cx.turtle().layout().flow, Flow::Right { wrap: true, .. });
+    let laid_out_label = lay_out_label_in_room(cx, draw_text, label_walk, label_align, wrap, text);
+    let first_line_center_y = if let Some(laid_out_text) = laid_out_label {
+        let first_row_height = laid_out_text.rows.first()
+            .map_or(0.0, |row| row.ascender_in_lpxs - row.descender_in_lpxs) * draw_text.font_scale;
+        // The first line of a label that shrank stays as far down as usual, so that the mark beside it isn't cut off.
+        let usual_center_y = (first_row_height / laid_out_text.shrink_scale * 0.5) as f64;
+        let center_y = (first_row_height * 0.5) as f64;
+        let mut label_walk = label_walk;
+        label_walk.margin.top += usual_center_y - center_y;
+        Some(draw_text.draw_walk_laidout(cx, label_walk, &laid_out_text).pos.y + center_y)
     } else {
         draw_text.draw_walk(cx, label_walk, label_align, text);
         None
     };
     draw_bg.end(cx);
     // We line the mark box up with the label's first line, not the middle of a wrapped label.
-    if let Some((laid_out_text, label_rect)) = laid_out_label {
-        if let Some(first_row) = laid_out_text.rows.first() {
-            let first_row_height = (first_row.ascender_in_lpxs - first_row.descender_in_lpxs) * draw_text.font_scale;
-            let rect = draw_bg.area().rect(cx);
-            let mark_box_offset_y = label_rect.pos.y + first_row_height as f64 * 0.5 - (rect.pos.y + rect.size.y * 0.5);
-            draw_bg.set_instance_on_area(cx, live_id!(mark_box_offset_y), &[mark_box_offset_y as f32]);
-        }
+    if let Some(first_line_center_y) = first_line_center_y {
+        let rect = draw_bg.area().rect(cx);
+        let mark_box_offset_y = first_line_center_y - (rect.pos.y + rect.size.y * 0.5);
+        draw_bg.set_instance_on_area(cx, live_id!(mark_box_offset_y), &[mark_box_offset_y as f32]);
     }
 }
 

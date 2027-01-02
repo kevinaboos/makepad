@@ -462,6 +462,10 @@ pub struct DropDown2 {
     walk: Walk,
     #[layout]
     layout: Layout,
+    /// While we're narrower than this, the selected item's label wraps if it doesn't fit on one line,
+    /// and gets smaller if one of its words doesn't fit either.
+    #[live]
+    wrap_label_below_width: f64,
 
     #[live(true)]
     visible: bool,
@@ -911,8 +915,13 @@ impl DropDown2 {
             .get(self.selected_item)
             .map(String::as_str)
             .unwrap_or(" ");
+        let is_narrow = cx.turtle().width() < self.wrap_label_below_width;
+        let wrap = is_narrow || matches!(self.layout.flow, Flow::Right { wrap: true, .. });
+        let shrink_to_fit = self.draw_text.shrink_to_fit;
+        self.draw_text.shrink_to_fit |= is_narrow;
         self.draw_text
-            .draw_walk(cx, Walk::fit(), Align::default(), label);
+            .draw_walk_with_wrap(cx, Walk::fit(), Align::default(), wrap, label);
+        self.draw_text.shrink_to_fit = shrink_to_fit;
         self.draw_bg.end(cx);
         if !self.disabled(cx) && !self.labels.is_empty() {
             cx.add_nav_stop(self.draw_bg.area(), NavRole::DropDown, Inset::default());
@@ -922,17 +931,23 @@ impl DropDown2 {
     fn draw_popup(&mut self, cx: &mut Cx2d, trigger: Rect) {
         let pass = cx.current_pass_size();
         let first_draw = self.geom.is_none();
+        let scale = self.draw_item_text.font_scale as f64;
+        let padding_w = self.item_padding.left + self.item_padding.right + self.popup_padding.max(0.0) * 2.0;
+        // The labels wrap if the window is too narrow for a popup that's as wide as they are.
+        let max_text_w = (pass.x - self.popup_margin.max(0.0) * 2.0 - padding_w).max(0.0);
+        let texts: Vec<_> = self.labels.iter()
+            .map(|label| self.draw_item_text.layout(
+                cx, 0.0, 0.0, Some((max_text_w / scale) as f32), true, Align::default(), label,
+            ))
+            .collect();
         let mut content_w = 0.0_f64;
         let mut item_h = self.item_height;
-        for label in &self.labels {
-            let text = self.draw_item_text.layout(cx, 0.0, 0.0, None, false, Align::default(), label);
-            let scale = self.draw_item_text.font_scale as f64;
-            content_w = content_w.max(text.size_in_lpxs.width as f64 * scale
-                + self.item_padding.left + self.item_padding.right);
+        for text in &texts {
+            content_w = content_w.max(text.size_in_lpxs.width as f64 * scale);
             item_h = item_h.max(text.size_in_lpxs.height as f64 * scale
                 + self.item_padding.top + self.item_padding.bottom);
         }
-        content_w = (content_w + self.popup_padding.max(0.0) * 2.0).max(self.popup_min_width);
+        content_w = (content_w + padding_w).max(self.popup_min_width);
         let mut geom = layout_apple_popup(
             pass,
             trigger,
@@ -999,7 +1014,7 @@ impl DropDown2 {
                 .with_scroll(dvec2(0.0, geom.scroll)),
         );
         let hover = self.hover_item;
-        for (i, label) in self.labels.iter().enumerate() {
+        for (i, text) in texts.iter().enumerate() {
             let is_hover = hover == Some(i);
             let is_active = i == self.selected_item;
             self.draw_item.hover = if is_hover && !is_active { 1.0 } else { 0.0 };
@@ -1015,8 +1030,7 @@ impl DropDown2 {
             );
             self.draw_item_text.hover = self.draw_item.hover;
             self.draw_item_text.active = self.draw_item.active;
-            self.draw_item_text
-                .draw_walk(cx, Walk::fit(), Align { x: 0.0, y: 0.5 }, label);
+            self.draw_item_text.draw_walk_laidout(cx, Walk::fit(), text);
             self.draw_item.end(cx);
         }
         cx.end_turtle();

@@ -204,9 +204,14 @@ impl Widget for Tooltip {
     }
 }
 
+/// Content that has to get narrower than this to fit beside its anchor goes above or below it instead,
+/// since there'd only be room for a word or two in each line of its text.
+const MIN_WIDTH_BESIDE_ANCHOR: f64 = 120.0;
+
 impl Tooltip {
     /// Chooses the side and rect for content of the given `size` next to `anchor`, kept inside `avail`.
-    /// The anchor's side is kept when the content fits there or when the opposite side has even less room.
+    /// The anchor's side is kept when the content fits there or when the opposite side has even less room,
+    /// unless there's too little room on both its left and its right (see [`MIN_WIDTH_BESIDE_ANCHOR`]).
     pub fn place(anchor: &TooltipAnchor, avail: Rect, size: Vec2d) -> TooltipPlacement {
         let a = anchor.rect;
         let gap = anchor.gap;
@@ -217,13 +222,19 @@ impl Tooltip {
         let room_above = a.pos.y - gap - top;
         let room_below = bottom - (a.pos.y + a.size.y) - gap;
 
-        let (needed, room, room_opposite, opposite) = match anchor.side {
+        let room_beside = room_left.max(room_right);
+        let is_squeezed_beside = size.x > room_beside && room_beside < MIN_WIDTH_BESIDE_ANCHOR;
+        let wanted_side = match anchor.side {
+            TooltipPosition::Left | TooltipPosition::Right if is_squeezed_beside => TooltipPosition::Top,
+            side => side,
+        };
+        let (needed, room, room_opposite, opposite) = match wanted_side {
             TooltipPosition::Top => (size.y, room_above, room_below, TooltipPosition::Bottom),
             TooltipPosition::Bottom => (size.y, room_below, room_above, TooltipPosition::Top),
             TooltipPosition::Left => (size.x, room_left, room_right, TooltipPosition::Right),
             TooltipPosition::Right => (size.x, room_right, room_left, TooltipPosition::Left),
         };
-        let side = if needed <= room || room >= room_opposite { anchor.side } else { opposite };
+        let side = if needed <= room || room >= room_opposite { wanted_side } else { opposite };
 
         let width = match side {
             TooltipPosition::Left => size.x.min(room_left),

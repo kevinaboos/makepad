@@ -1,5 +1,6 @@
 use crate::{
     animator::{Animate, Animator, AnimatorAction, AnimatorImpl, Play},
+    check_box::{lay_out_label_in_room, room_for_label},
     makepad_derive_widget::*,
     makepad_draw::*,
     makepad_script::ScriptFnRef,
@@ -486,11 +487,18 @@ pub struct Button {
     /// room to move within.
     #[live]
     label_align: Align,
+    /// Whether a `Fit` label wraps beside the icon when it doesn't fit within our width or max width.
+    /// If even its words don't fit there, or only if they're much smaller, we leave out the icon.
+    #[live]
+    wrap_label: bool,
     #[walk]
     walk: Walk,
 
     #[layout]
     layout: Layout,
+    /// The most that the left and the right padding can each take, like a view's.
+    #[live]
+    max_side_padding: Option<FitBound>,
 
     #[live(true)]
     grab_key_focus: bool,
@@ -762,10 +770,23 @@ impl Widget for Button {
             return DrawStep::done();
         }
 
-        self.draw_bg.begin(cx, walk, self.layout);
-        self.draw_icon.draw_walk(cx, self.icon_walk);
-        self.draw_text
-            .draw_walk(cx, self.label_walk, self.label_align, self.text.as_ref());
+        let mut layout = self.layout;
+        cx.limit_side_padding(&mut layout.padding, self.max_side_padding);
+        self.draw_bg.begin(cx, walk, layout);
+        if !self.wrap_label || self.do_words_fit_beside_icon(cx) {
+            self.draw_icon.draw_walk(cx, self.icon_walk);
+        }
+        let wrapped_label = if self.wrap_label {
+            lay_out_label_in_room(cx, &mut self.draw_text, self.label_walk, self.label_align, true, self.text.as_ref())
+        } else {
+            None
+        };
+        if let Some(wrapped_label) = wrapped_label {
+            self.draw_text.draw_walk_laidout(cx, self.label_walk, &wrapped_label);
+        } else {
+            self.draw_text
+                .draw_walk(cx, self.label_walk, self.label_align, self.text.as_ref());
+        }
         self.draw_bg.end(cx);
         cx.add_nav_stop(self.draw_bg.area(), NavRole::TextInput, Inset::default());
         DrawStep::done()
@@ -789,6 +810,20 @@ fn is_activation_key(key_code: KeyCode) -> bool {
 }
 
 impl Button {
+    /// Whether the icon leaves enough room for each word of the label.
+    fn do_words_fit_beside_icon(&mut self, cx: &mut Cx2d) -> bool {
+        /// A label with `shrink_to_fit` shouldn't get any smaller than this just for the icon.
+        const MIN_SHRINK_SCALE: f32 = 0.75;
+
+        let Some(room) = room_for_label(cx, self.label_walk).filter(|_| !self.icon_walk.width.is_fit()) else {
+            return true;
+        };
+        let icon_width = cx.peek_walk_turtle(self.icon_walk).size.x + self.icon_walk.margin.width() + self.layout.spacing;
+        let room_in_lpxs = (room - icon_width).max(0.0) as f32 / self.draw_text.font_scale.max(0.0001);
+        let laid_out_text = self.draw_text.layout(cx, 0.0, 0.0, Some(room_in_lpxs), true, self.label_align, self.text.as_ref());
+        !laid_out_text.has_broken_word && laid_out_text.shrink_scale >= MIN_SHRINK_SCALE
+    }
+
     pub fn draw_button(&mut self, cx: &mut Cx2d, label: &str) {
         self.draw_bg.begin(cx, self.walk, self.layout);
         self.draw_icon.draw_walk(cx, self.icon_walk);
