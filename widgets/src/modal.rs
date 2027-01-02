@@ -85,6 +85,8 @@ pub struct Modal {
     /// still owns the press, it just declines to act on it.
     #[rust]
     cancel_scope: Option<CancelScope>,
+    #[rust]
+    opening_click: OpeningClick,
     /// Whether the modal can be dismissed via an external interaction, including:
     /// clicking outside the content view, pressing Escape, or performing
     /// the back navigational gesture (e.g., on Android).
@@ -140,7 +142,7 @@ impl Widget for Modal {
     }
 
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
-        if !self.is_open {
+        if !self.is_open || self.opening_click.takes(cx, event, self.draw_bg.area()) {
             return;
         }
         if ModalAction::is_dismissal(event) {
@@ -274,6 +276,7 @@ impl Modal {
         // Assigning drops any previous scope, which matters because `open()` has no
         // already-open guard and callers re-open freely.
         self.cancel_scope = Some(self.begin_cancel_scope(cx));
+        self.opening_click = OpeningClick::new(cx);
         // Redraw the overlay draw_list directly so the first open is visible
         // even before the overlay content has refreshed its draw area.
         if let Some(draw_list) = &self.draw_list {
