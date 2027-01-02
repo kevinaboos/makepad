@@ -354,6 +354,7 @@ pub(crate) struct WaylandState {
     pub(crate) cursor_manager: Option<wp_cursor_shape_manager_v1::WpCursorShapeManagerV1>,
     pub(crate) cursor_shape: Option<wp_cursor_shape_device_v1::WpCursorShapeDeviceV1>,
     pub(crate) pointer: Option<wl_pointer::WlPointer>,
+    pub(crate) keyboard: Option<wl_keyboard::WlKeyboard>,
     /// The touchpad gestures global (`zwp_pointer_gestures_v1`) when the compositor
     /// offers one, and the pinch object it hands out for our pointer.
     pub(crate) pointer_gestures: Option<zwp_pointer_gestures_v1::ZwpPointerGesturesV1>,
@@ -487,6 +488,7 @@ impl WaylandState {
             cursor_manager: None,
             cursor_shape: None,
             pointer: None,
+            keyboard: None,
             pointer_gestures: None,
             pinch_gesture: None,
             pinch_scale: 1.0,
@@ -1213,17 +1215,44 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandState {
         qhandle: &QueueHandle<Self>,
     ) {
         state.ensure_data_device(qhandle);
-        if let Some(input_manager) = state.text_input_manager.as_ref() {
-            state.text_input = Some(input_manager.get_text_input(&seat, qhandle, ()));
+        if state.text_input.is_none() {
+            if let Some(input_manager) = state.text_input_manager.as_ref() {
+                state.text_input = Some(input_manager.get_text_input(&seat, qhandle, ()));
+            }
         }
+        // We get this again whenever a kind of device comes or goes, like a Bluetooth mouse that
+        // fell asleep. So we only get what we don't have yet: each keyboard object that we hold
+        // gets every key press, and two of them would type each letter twice.
         if let wl_seat::Event::Capabilities {
             capabilities: WEnum::Value(capabilities),
         } = event
         {
-            if capabilities.contains(wl_seat::Capability::Keyboard) {
-                seat.get_keyboard(qhandle, ());
+            if !capabilities.contains(wl_seat::Capability::Keyboard) {
+                if let Some(keyboard) = state.keyboard.take() {
+                    if keyboard.version() >= wl_keyboard::REQ_RELEASE_SINCE {
+                        keyboard.release();
+                    }
+                    // We won't receive the releases of keys that are still pressed.
+                    state.timers.stop_timer(KEY_REPEAT_TIMER_ID);
+                    state.key_repeat = None;
+                    state.pressed_keys.clear();
+                }
+            } else if state.keyboard.is_none() {
+                state.keyboard = Some(seat.get_keyboard(qhandle, ()));
             }
-            if capabilities.contains(wl_seat::Capability::Pointer) {
+            if !capabilities.contains(wl_seat::Capability::Pointer) {
+                if let Some(cursor_shape) = state.cursor_shape.take() {
+                    cursor_shape.destroy();
+                }
+                if let Some(pinch_gesture) = state.pinch_gesture.take() {
+                    pinch_gesture.destroy();
+                }
+                if let Some(pointer) = state.pointer.take() {
+                    if pointer.version() >= wl_pointer::REQ_RELEASE_SINCE {
+                        pointer.release();
+                    }
+                }
+            } else if state.pointer.is_none() {
                 let pointer = seat.get_pointer(qhandle, ());
                 if let Some(manager) = state.cursor_manager.as_ref() {
                     state.cursor_shape = Some(manager.get_pointer(&pointer, qhandle, ()));
