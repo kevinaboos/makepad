@@ -140299,6 +140299,7 @@ pub const WM_LBUTTONDOWN: u32 = 513u32;
 pub const WM_LBUTTONUP: u32 = 514u32;
 pub const WM_MBUTTONDOWN: u32 = 519u32;
 pub const WM_MBUTTONUP: u32 = 520u32;
+pub const WM_MOUSEHWHEEL: u32 = 526u32;
 pub const WM_MOUSEMOVE: u32 = 512u32;
 pub const WM_MOUSEWHEEL: u32 = 522u32;
 pub const WM_NCCALCSIZE: u32 = 131u32;

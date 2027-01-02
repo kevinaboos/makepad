@@ -2182,6 +2182,7 @@ Windows.Win32.UI.WindowsAndMessaging.WM_LBUTTONDOWN
 Windows.Win32.UI.WindowsAndMessaging.WM_LBUTTONUP
 Windows.Win32.UI.WindowsAndMessaging.WM_MBUTTONDOWN
 Windows.Win32.UI.WindowsAndMessaging.WM_MBUTTONUP
+Windows.Win32.UI.WindowsAndMessaging.WM_MOUSEHWHEEL
 Windows.Win32.UI.WindowsAndMessaging.WM_MOUSEMOVE
 Windows.Win32.UI.WindowsAndMessaging.WM_MOUSEWHEEL
 Windows.Win32.UI.WindowsAndMessaging.WM_NCCALCSIZE

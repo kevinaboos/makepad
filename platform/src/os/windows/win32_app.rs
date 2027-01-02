@@ -52,7 +52,7 @@ use {
                         IDC_HELP, IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS,
                         IDC_SIZENWSE, IDC_SIZEWE, IDI_WINLOGO, IMAGE_ICON, LR_DEFAULTCOLOR, MSG,
                         PM_NOREMOVE, PM_REMOVE, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON,
-                        SYSTEM_METRICS_INDEX, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT,
+                        SYSTEM_METRICS_INDEX, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT,
                         WNDCLASSEXW,
                     },
                 },
@@ -174,18 +174,20 @@ unsafe fn coalesce_mouse_move(mut msg: MSG) -> MSG {
 }
 
 /// Coalesce a run of consecutive `WM_MOUSEWHEEL` messages for the same window
-/// into one message carrying the summed wheel delta.
+/// into one message carrying the summed wheel delta. A run of `WM_MOUSEHWHEEL`
+/// messages, which scroll sideways, is merged in the same way.
 ///
 /// Free-spinning wheels and precision touchpads can emit wheel messages faster
 /// than the vsync-paced loop consumes them, so without merging, a gesture
 /// builds a queue backlog that keeps replaying deltas after it ends. As with
-/// `coalesce_mouse_move`, only *adjacent* wheel messages are merged: we peek
-/// the next queued message and stop at the first non-wheel, so no other
+/// `coalesce_mouse_move`, only *adjacent* messages of the same wheel are merged:
+/// we peek the next queued message and stop at the first other one, so no other
 /// message is ever dropped or reordered. The wheel delta lives in the signed
 /// high word of `wParam`; the sum saturates to that range instead of wrapping.
 /// Position (`lParam`) and the key-state low word come from the newest message.
 unsafe fn coalesce_mouse_wheel(mut msg: MSG) -> MSG {
-    if msg.message != WM_MOUSEWHEEL {
+    let wheel = msg.message;
+    if wheel != WM_MOUSEWHEEL && wheel != WM_MOUSEHWHEEL {
         return msg;
     }
     let mut delta = (msg.wParam.0 >> 16) as u16 as i16 as i32;
@@ -195,19 +197,12 @@ unsafe fn coalesce_mouse_wheel(mut msg: MSG) -> MSG {
         if PeekMessageW(peek.as_mut_ptr(), Some(msg.hwnd), 0, 0, PM_NOREMOVE) == FALSE {
             break;
         }
-        if peek.assume_init().message != WM_MOUSEWHEEL {
-            break; // next message isn't a wheel — don't reorder past it
+        if peek.assume_init().message != wheel {
+            break; // next message isn't from the same wheel — don't reorder past it
         }
-        // It is a wheel: remove it, accumulate its delta and take its position/state.
+        // It is the same wheel: remove it, accumulate its delta and take its position/state.
         let mut taken = std::mem::MaybeUninit::uninit();
-        if PeekMessageW(
-            taken.as_mut_ptr(),
-            Some(msg.hwnd),
-            WM_MOUSEWHEEL,
-            WM_MOUSEWHEEL,
-            PM_REMOVE,
-        ) == FALSE
-        {
+        if PeekMessageW(taken.as_mut_ptr(), Some(msg.hwnd), wheel, wheel, PM_REMOVE) == FALSE {
             break;
         }
         msg = taken.assume_init();
