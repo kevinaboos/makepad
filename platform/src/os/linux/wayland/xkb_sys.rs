@@ -517,7 +517,8 @@ pub fn xkb_keysym_to_keycode(keysym: xkb_keysym_t) -> crate::event::keyboard::Ke
         XKB_KEY_Shift_L | XKB_KEY_Shift_R => KeyCode::Shift,
         XKB_KEY_Control_L | XKB_KEY_Control_R => KeyCode::Control,
 
-        XKB_KEY_equal => KeyCode::Equals,
+        // The keysym of Shift and this key, or of the plus key that other layouts have.
+        XKB_KEY_equal | XKB_KEY_plus => KeyCode::Equals,
         XKB_KEY_minus => KeyCode::Minus,
         XKB_KEY_bracketright => KeyCode::RBracket,
         XKB_KEY_bracketleft => KeyCode::LBracket,

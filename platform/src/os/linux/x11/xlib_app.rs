@@ -1614,7 +1614,8 @@ impl XlibApp {
             x11_sys::XK_Control_L => KeyCode::Control,
             x11_sys::XK_Control_R => KeyCode::Control,
 
-            x11_sys::XK_equal => KeyCode::Equals,
+            // The keysym of Shift and this key, or of the plus key that other layouts have.
+            x11_sys::XK_equal | x11_sys::XK_plus => KeyCode::Equals,
             x11_sys::XK_minus => KeyCode::Minus,
             x11_sys::XK_bracketright => KeyCode::RBracket,
             x11_sys::XK_bracketleft => KeyCode::LBracket,

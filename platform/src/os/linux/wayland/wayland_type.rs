@@ -9,7 +9,7 @@ impl Into<wp_cursor_shape_device_v1::Shape> for MouseCursor {
             MouseCursor::Default => wp_cursor_shape_device_v1::Shape::Default,
             MouseCursor::Crosshair => wp_cursor_shape_device_v1::Shape::Crosshair,
             MouseCursor::Hand => wp_cursor_shape_device_v1::Shape::Pointer,
-            MouseCursor::Arrow => wp_cursor_shape_device_v1::Shape::ContextMenu,
+            MouseCursor::Arrow => wp_cursor_shape_device_v1::Shape::Default,
             MouseCursor::Move => wp_cursor_shape_device_v1::Shape::Move,
             MouseCursor::Text => wp_cursor_shape_device_v1::Shape::Text,
             MouseCursor::Wait => wp_cursor_shape_device_v1::Shape::Wait,
