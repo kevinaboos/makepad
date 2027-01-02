@@ -1249,6 +1249,10 @@ pub struct DrawText {
     #[live]
     pub balance_lines: bool,
 
+    /// See [`LayoutOptions::shrink_to_fit`].
+    #[live]
+    pub shrink_to_fit: bool,
+
     /// Whether to lay text out like any other, but without drawing any of its glyphs.
     /// A transparent `color` wouldn't hide emoji, which have their own colors.
     #[rust]
@@ -2139,11 +2143,15 @@ impl DrawText {
         let walk = cx.place_wrapped_fill(walk, cx.align_list_len());
         let mut max_width_in_lpxs = self.max_layout_width_for_walk(cx, walk);
 
-        // For Fit-width containers with a max bound, resolve the bound so that
-        // ellipsis truncation, max_lines clamping and balanced lines can work. Without this,
+        // For Fit-width containers with a max bound, resolve the bound so that wrapping,
+        // ellipsis truncation, max_lines clamping, balanced lines and shrinking can work. Without this,
         // Fit layouts are unconstrained and text is laid out at full width on one line.
         if max_width_in_lpxs.is_none()
-            && (self.text_overflow == TextOverflow::Ellipsis || self.max_lines > 0 || self.balance_lines)
+            && (cx.walk_max_width(walk).is_some()
+                || self.text_overflow == TextOverflow::Ellipsis
+                || self.max_lines > 0
+                || self.balance_lines
+                || self.shrink_to_fit)
         {
             let ellipsis_width_in_lpxs = (self.text_overflow == TextOverflow::Ellipsis).then(|| {
                 self.layout(cx, 0.0, 0.0, None, false, Align::default(), "…")
@@ -2179,9 +2187,13 @@ impl DrawText {
         if !walk.width.is_fit() {
             return None;
         }
-        let resolved = cx
-            .walk_max_width(walk)
-            .or_else(|| cx.current_turtle_max_width())?;
+        // The current turtle can have the same bound as the walk, like a label's, but the walk's margin is within it.
+        // A text that only just fits may use up its right margin, though.
+        let turtle_max = cx.current_turtle_max_width().map(|width| width - walk.margin.left);
+        let resolved = match (cx.walk_max_width(walk), turtle_max) {
+            (Some(walk_max), Some(turtle_max)) => walk_max.min(turtle_max),
+            (walk_max, turtle_max) => walk_max.or(turtle_max)?,
+        };
         let padding = cx.turtle().padding();
         let available_in_lpxs = ((resolved - padding.left - padding.right).max(0.0) as f32)
             / self.font_scale.max(0.0001);
@@ -2221,6 +2233,14 @@ impl DrawText {
         } else {
             0.0
         };
+        // A `Fit` text is only as wide as its widest row, so its rows line up within that width
+        // instead of the maximum width they were laid out for.
+        let unused_width_in_lpxs = if walk.width.is_fit() {
+            let row_starts = laidout_text.rows.iter().map(|row| row.origin_in_lpxs.x);
+            row_starts.reduce(f32::min).unwrap_or(0.0) * self.font_scale
+        } else {
+            0.0
+        };
         // The first row's baseline as drawn: its ascender, the ink shift and the
         // glyph shift (which scales the unscaled glyph size, as `draw_glyph` does).
         let shift_y_in_lpxs = laidout_text
@@ -2255,7 +2275,7 @@ impl DrawText {
         let origin_in_lpxs = Point::new(turtle_rect.pos.x as f32, turtle_rect.pos.y as f32);
         self.draw_rows(
             cx,
-            Point::new(origin_in_lpxs.x, origin_in_lpxs.y + ink_shift_in_lpxs),
+            Point::new(origin_in_lpxs.x - unused_width_in_lpxs, origin_in_lpxs.y + ink_shift_in_lpxs),
             &laidout_text.rows,
         );
 
@@ -2811,6 +2831,7 @@ impl DrawText {
                 is_start_reserved: self.is_start_reserved,
                 following_room_in_lpxs: self.following_room_in_lpxs,
                 balance_rows: self.balance_lines,
+                shrink_to_fit: self.shrink_to_fit,
             },
         });
         drop(fonts);

@@ -42,6 +42,8 @@ pub const LAYOUT_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
 
 /// How many rows a text can have for us to balance them. The more there are, the longer it takes, and the less it changes.
 pub const MAX_BALANCED_ROWS: usize = 40;
+/// How small `LayoutOptions::shrink_to_fit` can make a text, compared to its actual size.
+const MIN_SHRUNK_FONT_SCALE: f32 = 0.5;
 
 /// A layout cache entry, tracked with its estimated size, the tick and frame generation it
 /// was last used in, and the tick under which it is registered in `Layouter::cache_lru_order`.
@@ -246,16 +248,34 @@ impl Layouter {
             .loader
             .get_or_load_font_family(params.style.font_family_id)
             .clone();
-        let lay_out = |options| {
-            LayoutContext::new(font_family.clone(), params.text.clone(), params.style, options)
+        let lay_out = |style, options| {
+            LayoutContext::new(font_family.clone(), params.text.clone(), style, options)
                 .layout_multiline()
         };
-        let laidout_text = lay_out(params.options);
-        if params.options.balance_rows {
-            balance_rows(laidout_text, params.options, lay_out)
-        } else {
-            laidout_text
+        let mut style = params.style;
+        let mut laidout_text = lay_out(style, params.options);
+        let mut shrink_scale = 1.0;
+        if params.options.shrink_to_fit && !laidout_text.fits() {
+            // The largest size that fits, to within a percent.
+            let mut too_big_scale = 1.0;
+            shrink_scale = MIN_SHRUNK_FONT_SCALE;
+            while too_big_scale - shrink_scale > 0.01 {
+                let scale = (shrink_scale + too_big_scale) * 0.5;
+                style.font_size_in_pts = params.style.font_size_in_pts * scale;
+                if lay_out(style, params.options).fits() {
+                    shrink_scale = scale;
+                } else {
+                    too_big_scale = scale;
+                }
+            }
+            style.font_size_in_pts = params.style.font_size_in_pts * shrink_scale;
+            laidout_text = lay_out(style, params.options);
         }
+        if params.options.balance_rows {
+            laidout_text = balance_rows(laidout_text, params.options, |options| lay_out(style, options));
+        }
+        laidout_text.shrink_scale = shrink_scale;
+        laidout_text
     }
 }
 
@@ -282,6 +302,7 @@ fn balance_rows(
         });
         let fits = narrower.rows.len() <= num_rows
             && !narrower.is_truncated
+            && (!narrower.has_broken_word || laidout_text.has_broken_word)
             && narrower.size_in_lpxs.width <= width as f32;
         if fits {
             laidout_text = narrower;
@@ -402,6 +423,7 @@ struct LayoutContext {
     has_break_at_start: bool,
     is_glued_to_next_run: bool,
     is_trailing_glue_reserved: bool,
+    has_broken_word: bool,
     // What we draw at the end of a row that wraps right after a soft hyphen.
     hyphen: Option<Rc<ShapedText>>,
 }
@@ -426,6 +448,7 @@ impl LayoutContext {
             has_break_at_start: false,
             is_glued_to_next_run: false,
             is_trailing_glue_reserved: false,
+            has_broken_word: false,
             hyphen: None,
         }
     }
@@ -645,6 +668,7 @@ impl LayoutContext {
                         {
                             self.layout_directly(unit.len);
                         } else {
+                            self.has_broken_word = true;
                             self.layout_by_grapheme(unit);
                         }
                     } else {
@@ -881,6 +905,8 @@ impl LayoutContext {
             has_missing_glyph: self.rows.iter().flat_map(|row| &row.glyphs).any(|glyph| glyph.id == 0),
             rows: self.rows,
             is_truncated,
+            has_broken_word: self.has_broken_word,
+            shrink_scale: 1.0,
             line_break_before_next_run,
             is_trailing_glue_reserved,
         }
@@ -1434,6 +1460,9 @@ pub struct LayoutOptions {
     ///
     /// The text gets as narrow as it can without taking up any more rows, like with CSS `text-wrap: balance`.
     pub balance_rows: bool,
+    /// Whether text gets smaller, down to half its size, so that each of its words fits in a row
+    /// instead of breaking between two characters, and all of it fits in `max_rows`.
+    pub shrink_to_fit: bool,
 }
 
 impl Default for LayoutOptions {
@@ -1454,6 +1483,7 @@ impl Default for LayoutOptions {
             is_start_reserved: false,
             following_room_in_lpxs: 0.0,
             balance_rows: false,
+            shrink_to_fit: false,
         }
     }
 }
@@ -1492,6 +1522,7 @@ impl PartialEq for LayoutOptions {
             && self.is_start_reserved == other.is_start_reserved
             && self.following_room_in_lpxs.to_bits() == other.following_room_in_lpxs.to_bits()
             && self.balance_rows == other.balance_rows
+            && self.shrink_to_fit == other.shrink_to_fit
     }
 }
 
@@ -1504,6 +1535,10 @@ pub struct LaidoutText {
     pub has_missing_glyph: bool,
     /// True when the text was truncated (e.g., due to `max_rows` or ellipsis).
     pub is_truncated: bool,
+    /// Whether a word that's too long for a row broke between two of its characters.
+    pub has_broken_word: bool,
+    /// How much smaller `LayoutOptions::shrink_to_fit` made the text, or 1.0 if it's at its actual size.
+    pub shrink_scale: f32,
     /// The `line_break_before` for the next run on the same line, so ours with this text appended.
     pub line_break_before_next_run: PrecedingContext,
     /// Whether the trailing glue fit right after the text's last unit.
@@ -1513,6 +1548,11 @@ pub struct LaidoutText {
 }
 
 impl LaidoutText {
+    /// Whether all of the text fit, without any broken words.
+    fn fits(&self) -> bool {
+        !self.is_truncated && !self.has_broken_word
+    }
+
     /// How far down the text has to move for its *ink* to sit in the middle of
     /// the box `size_in_lpxs` describes, instead of its line box.
     ///
@@ -2053,6 +2093,8 @@ mod tests {
             rows: Vec::new(),
             has_missing_glyph: false,
             is_truncated: false,
+            has_broken_word: false,
+            shrink_scale: 1.0,
             line_break_before_next_run: Default::default(),
             is_trailing_glue_reserved: false,
         })
