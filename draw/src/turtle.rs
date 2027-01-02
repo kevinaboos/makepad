@@ -4741,6 +4741,7 @@ impl<'a, 'b> Cx2d<'a, 'b> {
     /// See [`begin_turtle`] for more information.
     pub fn begin_turtle_with_guard(&mut self, walk: Walk, layout: Layout, guard: Area) {
         let walk = self.resolve_walk(walk, ResolveAt::BeforeBegin);
+        let walk = self.place_wrapped_fill(walk, self.align_list.len());
         let parent = self.turtle();
 
         let outer_origin = if let Some(outer_origin) = walk.abs_pos {
@@ -5146,74 +5147,71 @@ impl<'a, 'b> Cx2d<'a, 'b> {
     /// Computes the maximum available height for the current turtle by walking up
     /// the ancestor turtle stack and evaluating any `Fit { max }` constraints.
     ///
-    /// Returns the tightest (smallest) max height found, accounting for padding
-    /// consumed by each ancestor layer. Returns `f64::MAX` if no ancestor has a
-    /// max constraint.
+    /// Returns the tightest (smallest) max height found, accounting for the padding
+    /// and margins consumed by each ancestor layer and for the current turtle's margins.
+    /// The current turtle's own padding is part of its height, so that's not subtracted.
+    /// Returns `f64::MAX` if no ancestor has a max constraint.
     ///
     /// This is useful for widgets like TextInput that need to know when to start
     /// scrolling, even when their own walk height is unbounded `Fit`.
     pub fn compute_max_height_from_ancestors(&self) -> f64 {
         let mut max_height = f64::MAX;
-        let current = self.turtles.last().unwrap();
-        let mut consumed_padding = current.padding().height();
+        let mut consumed_height = 0.0;
 
         // Walk ancestors (skip self)
         for ancestor_index in (0..self.turtles.len().saturating_sub(1)).rev() {
             let ancestor = &self.turtles[ancestor_index];
+            let child = &self.turtles[ancestor_index + 1];
+            consumed_height += child.walk.margin.height() + ancestor.padding().height();
             if let Some(ancestor_max) = self
                 .content_bounds_for_turtle(&ancestor.walk, Axis::Height, ancestor_index)
                 .max
             {
-                let available = ancestor_max - consumed_padding;
+                let available = ancestor_max - consumed_height;
                 max_height = max_height.min(available);
             }
 
             // If this ancestor has a known (non-NaN) height, it already constrains
             // children via layout, so we don't need to look further up.
             if !ancestor.height().is_nan() {
-                let available =
-                    ancestor.inner_height() - consumed_padding + current.padding().height();
+                let available = ancestor.height() - consumed_height;
                 max_height = max_height.min(available);
                 break;
             }
-
-            consumed_padding += ancestor.padding().height();
         }
-        max_height
+        max_height.max(0.0)
     }
 
     /// Walks up the turtle stack looking for the tightest `Fit { max }` width
-    /// constraint on any ancestor, accounting for padding/spacing consumed by
-    /// each ancestor layer. Returns `f64::MAX` if no ancestor has a max constraint.
+    /// constraint on any ancestor, in the same way as [`Self::compute_max_height_from_ancestors`].
+    /// Returns `f64::MAX` if no ancestor has a max constraint.
     ///
     /// This is useful for widgets like TextInput that need to know when to start
     /// horizontal scrolling, even when their own walk width is unbounded `Fit`.
     pub fn compute_max_width_from_ancestors(&self) -> f64 {
         let mut max_width = f64::MAX;
-        let current = self.turtles.last().unwrap();
-        let mut consumed_padding = current.padding().width();
+        let mut consumed_width = 0.0;
 
         // Walk ancestors (skip self)
         for ancestor_index in (0..self.turtles.len().saturating_sub(1)).rev() {
             let ancestor = &self.turtles[ancestor_index];
+            let child = &self.turtles[ancestor_index + 1];
+            consumed_width += child.walk.margin.width() + ancestor.padding().width();
             if let Some(ancestor_max) = self
                 .content_bounds_for_turtle(&ancestor.walk, Axis::Width, ancestor_index)
                 .max
             {
-                let available = ancestor_max - consumed_padding;
+                let available = ancestor_max - consumed_width;
                 max_width = max_width.min(available);
             }
 
             if !ancestor.width().is_nan() {
-                let available =
-                    ancestor.inner_width() - consumed_padding + current.padding().width();
+                let available = ancestor.width() - consumed_width;
                 max_width = max_width.min(available);
                 break;
             }
-
-            consumed_padding += ancestor.padding().width();
         }
-        max_width
+        max_width.max(0.0)
     }
 
     /// Pushes a clip rect entry and returns the index of that entry in the align list.
@@ -5274,37 +5272,48 @@ impl<'a, 'b> Cx2d<'a, 'b> {
         self.walk_turtle_internal(walk, self.align_list.len())
     }
 
+    /// Returns the width of a `Fill` walk in a wrapping row, and whether it starts a new row:
+    /// it takes the rest of the current row if its minimum width fits there, or else all of a new one.
+    ///
+    /// This is intentionally a one-pass row fill, not part of the multi-item flex solver.
+    /// Returns `None` for any other walk, or if the current turtle's width is unknown.
+    fn wrapped_fill_width(&self, walk: &Walk) -> Option<(f64, bool)> {
+        let Size::Fill { min, max, .. } = walk.width else { return None };
+        if walk.abs_pos.is_some() || !matches!(self.turtle().flow(), Flow::Right { wrap: true, .. }) {
+            return None;
+        }
+        let margin = walk.margin.width();
+        let bounds = ContentBounds::from_fill(min, max, margin);
+        let remaining = self.turtle().unused_inner_width_for_current_row() - self.turtle_next_walk_offset().x;
+        let starts_row = self.turtle_current_row_has_in_flow_walks() && bounds.min.unwrap_or(0.0) + margin > remaining;
+        let outer = if starts_row { self.turtle().inner_width() } else { remaining };
+        outer.is_finite().then(|| (bounds.clamp(outer - margin), starts_row))
+    }
+
+    /// Gives a `Fill` walk in a wrapping row its actual width, and starts a new row if it needs one.
+    /// See [`Self::wrapped_fill_width`], which also says which walks this leaves as they are.
+    pub(crate) fn place_wrapped_fill(&mut self, mut walk: Walk, align_list_start: usize) -> Walk {
+        let Some((width, starts_row)) = self.wrapped_fill_width(&walk) else { return walk };
+        if starts_row {
+            self.wrap_turtle(align_list_start);
+        }
+        walk.width = Size::Fixed(width);
+        // Main-axis Fill is definite now, so transfer aspect to a Fit
+        // cross axis through the ordinary foundation resolver.
+        self.resolve_walk(walk, ResolveAt::BeforeBegin)
+    }
+
     fn walk_turtle_internal(&mut self, walk: Walk, align_list_start: usize) -> Rect {
         let mut walk = self.resolve_walk(walk, ResolveAt::BeforeBegin);
 
-        // A wrapping Fill is intentionally a one-pass row fill, not part of
-        // the multi-item flex solver. Keep it on the current row when its
-        // minimum outer width fits; otherwise start fresh and use that row's
-        // full available width.
-        if matches!(self.turtle().flow(), Flow::Right { wrap: true, .. })
-            && walk.abs_pos.is_none()
+        walk = self.place_wrapped_fill(walk, align_list_start);
+        // A row of an unknown width has no rest to fill.
+        if let (Size::Fill { min, max, .. }, Flow::Right { wrap: true, .. }, None) =
+            (walk.width, self.turtle().flow(), walk.abs_pos)
         {
-            if let Size::Fill { min, max, .. } = walk.width {
-                let bounds = ContentBounds::from_fill(min, max, walk.margin.width());
-                let spacing = self.turtle_next_walk_offset().x;
-                let remaining = self.turtle().unused_inner_width_for_current_row() - spacing;
-                let minimum_outer = bounds
-                    .min
-                    .map_or(walk.margin.width(), |min| min + walk.margin.width());
-                if self.turtle_current_row_has_in_flow_walks() && minimum_outer > remaining {
-                    self.wrap_turtle(align_list_start);
-                }
-
-                let spacing = self.turtle_next_walk_offset().x;
-                let mut outer = self.turtle().unused_inner_width_for_current_row() - spacing;
-                if !outer.is_finite() {
-                    outer = minimum_outer;
-                }
-                walk.width = Size::Fixed(bounds.clamp(outer - walk.margin.width()));
-                // Main-axis Fill is definite now, so transfer aspect to a Fit
-                // cross axis through the ordinary foundation resolver.
-                walk = self.resolve_walk(walk, ResolveAt::BeforeBegin);
-            }
+            let bounds = ContentBounds::from_fill(min, max, walk.margin.width());
+            walk.width = Size::Fixed(bounds.clamp(bounds.min.unwrap_or(0.0)));
+            walk = self.resolve_walk(walk, ResolveAt::BeforeBegin);
         }
         let flow_spacing = self.turtle_next_walk_offset();
         let in_flow = walk.abs_pos.is_none() || walk.deferred;
@@ -5733,7 +5742,8 @@ impl<'a, 'b> Cx2d<'a, 'b> {
         let walk = self.resolve_walk(walk, ResolveAt::BeforeBegin);
         let turtle = self.turtles.last().unwrap();
         let size = dvec2(
-            turtle.next_walk_width(walk.width, walk.margin),
+            self.wrapped_fill_width(&walk)
+                .map_or_else(|| turtle.next_walk_width(walk.width, walk.margin), |(width, _)| width),
             turtle.next_walk_height(walk.height, walk.margin),
         );
 

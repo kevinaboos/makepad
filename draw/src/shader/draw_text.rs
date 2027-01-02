@@ -2136,6 +2136,7 @@ impl DrawText {
     /// Like [`Self::draw_walk`], but `wrap` decides whether the text wraps instead of the turtle's flow.
     pub fn draw_walk_with_wrap(&mut self, cx: &mut Cx2d, walk: Walk, align: Align, wrap: bool, text: &str) -> Rect {
         let walk = cx.resolve_walk(walk, ResolveAt::BeforeBegin);
+        let walk = cx.place_wrapped_fill(walk, cx.align_list_len());
         let mut max_width_in_lpxs = self.max_layout_width_for_walk(cx, walk);
 
         // For Fit-width containers with a max bound, resolve the bound so that
