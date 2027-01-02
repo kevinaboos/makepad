@@ -1016,7 +1016,10 @@ impl XlibApp {
                 x11_sys::ButtonRelease => {
                     // mouse up
                     let button = event.xbutton;
-                    if let Some(window_ptr) = self.window_map.get(&button.window) {
+                    // Each step of the wheel also releases its button (4 to 7), but that's no mouse-up.
+                    // It would make us forget what the mouse is over, which then never gets its hover-out.
+                    let is_wheel = button.button >= 4 && button.button <= 7;
+                    if let Some(window_ptr) = self.window_map.get(&button.window).filter(|_| !is_wheel) {
                         let window = &mut (**window_ptr);
                         window.send_mouse_up(
                             self.xbutton_to_mouse_button(button.button),
