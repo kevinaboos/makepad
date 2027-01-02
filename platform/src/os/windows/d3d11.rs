@@ -2454,8 +2454,9 @@ impl Cx {
     /// flags that are cleared unconditionally once the upload runs, and textures on a dirty
     /// rect consumed by `take_updated`, so each gate has to be re-armed or the empty slot is
     /// simply never refilled. The CPU-side sources all survive a device loss: texture pixels
-    /// live in `TextureFormat::Vec*`, geometry in `CxGeometry`, and shaders keep their compiled
-    /// DXBC in the on-disk cache, so nothing here needs recompiling.
+    /// live in `TextureFormat::Vec*` (or get loaded again, see `Texture::drop_pixels_once_uploaded()`),
+    /// geometry in `CxGeometry`, and shaders keep their compiled DXBC in the on-disk cache,
+    /// so nothing here needs recompiling.
     pub(crate) fn d3d11_forget_gpu_resources(&mut self) {
         // A query of the old device would never complete. The next poll makes a new one.
         self.textures.1.d3d = None;
@@ -2465,6 +2466,7 @@ impl Cx {
             if texture.format.is_vec() {
                 // The pixels are still in the format's own `data`, so re-arming the dirty rect
                 // is all it takes for the ordinary upload path to put the whole texture back.
+                // For one that dropped its pixels, this makes `Texture::has_lost_pixels()` true instead.
                 // `set_updated` is only defined for these formats and panics for the rest.
                 texture.set_updated(TextureUpdated::Full);
             } else {
@@ -3034,6 +3036,9 @@ pub struct CxOsTexture {
 
 impl CxTexture {
     pub fn update_vec_texture(&mut self, d3d11_cx: &D3d11Cx) {
+        if self.has_lost_pixels() {
+            return;
+        }
         // TODO maybe we can update the data instead of making a new texture?
         if self.alloc_vec() {}
         let updated = self.take_updated();
@@ -3348,6 +3353,7 @@ impl CxTexture {
             self.os.vec_alloc_width = width;
             self.os.vec_alloc_height = cap_height;
             self.os.vec_alloc_dxgi = dxgi_format.0;
+            self.drop_uploaded_pixels();
         }
     }
 

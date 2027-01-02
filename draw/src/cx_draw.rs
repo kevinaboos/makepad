@@ -1,6 +1,7 @@
 use {
     crate::{
         draw_list_2d::DrawList2d,
+        image_cache::{evict_unused_images, MAX_UNUSED_IMAGE_BYTES},
         makepad_math::{dvec2, Vec2d},
         makepad_platform::{
             Area, Cx, CxDrawPassParent, CxDrawPassRect, DrawEvent, DrawListId, DrawPass,
@@ -64,6 +65,7 @@ impl<'a> Drop for CxDraw<'a> {
         if self.cx.new_draw_event.redraw_all && !was_redrawing_all {
             self.fonts.borrow_mut().counters.redraw_all_requests += 1;
         }
+        evict_unused_images(self.cx, MAX_UNUSED_IMAGE_BYTES);
         self.pass_stack.clear();
         self.draw_list_stack.clear();
         self.cx.global::<CxDrawScratchPool>().0.push(CxDrawScratch {

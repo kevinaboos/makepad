@@ -3104,6 +3104,10 @@ impl CxTexture {
             }
         }
 
+        if self.has_lost_pixels() {
+            return;
+        }
+
         // Check for pending updates BEFORE calling alloc_vec(). alloc_vec() has
         // the side effect of marking the texture as allocated (self.alloc = Some)
         // and generating a GL texture name. If we bail out early on an empty
@@ -3572,6 +3576,7 @@ impl CxTexture {
 
             (gl.glBindTexture)(gl_sys::TEXTURE_2D, 0);
         }
+        self.drop_uploaded_pixels();
     }
 
     pub fn setup_video_texture(&mut self, gl: &LibGl) -> bool {

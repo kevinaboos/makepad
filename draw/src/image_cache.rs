@@ -131,14 +131,14 @@ fn get_decoded_size(natural_size: (usize, usize), drawn_size: (usize, usize)) ->
     (0..count_halvings(natural_size, drawn_size)).fold(natural_size, |size, _| halve_size(size))
 }
 
-/// Halves the `width` x `height` texels at the start of `src` (whose rows are `stride` texels
-/// apart) into a new buffer, averaging each 2x2 block the same way the mip chain does.
-fn halve_texels(src: &[u32], stride: usize, (width, height): (usize, usize)) -> Vec<u32> {
+/// Halves a `width` x `height` image into a new buffer, averaging each 2x2 block
+/// the same way the mip chain does.
+fn halve_texels(src: &[u32], (width, height): (usize, usize)) -> Vec<u32> {
     let (half_width, half_height) = halve_size((width, height));
     let mut half = Vec::with_capacity(half_width * half_height);
     for y in 0..half_height {
-        let row0 = y * 2 * stride;
-        let row1 = (y * 2 + 1).min(height - 1) * stride;
+        let row0 = y * 2 * width;
+        let row1 = (y * 2 + 1).min(height - 1) * width;
         for x in 0..half_width {
             let (x0, x1) = (x * 2, (x * 2 + 1).min(width - 1));
             half.push(box_average_bgra(&[
@@ -152,9 +152,25 @@ fn halve_texels(src: &[u32], stride: usize, (width, height): (usize, usize)) -> 
     half
 }
 
+/// Halves an image that's `size` pixels big the given number of times.
+fn shrink_texels(texels: &[u32], mut size: (usize, usize), halvings: usize) -> Vec<u32> {
+    if halvings == 0 {
+        return texels.to_vec();
+    }
+    let mut shrunk = halve_texels(texels, size);
+    for _ in 1..halvings {
+        size = halve_size(size);
+        shrunk = halve_texels(&shrunk, size);
+    }
+    shrunk
+}
+
 /// Returns whether `texture` has enough pixels to be drawn `drawn_size` pixels big,
 /// or to be drawn with all of the image's pixels if that's `None`.
 pub fn has_enough_pixels(cx: &mut Cx, texture: &Texture, drawn_size: Option<(usize, usize)>) -> bool {
+    if texture.has_lost_pixels(cx) {
+        return false;
+    }
     let Some(natural_size) = texture.natural_size(cx) else {
         return true;
     };
@@ -310,6 +326,96 @@ fn animation_atlas_layout_with_limit(
     Ok((total_width, total_height))
 }
 
+/// The frames of an animation that's being decoded.
+///
+/// Each one is shrunk as soon as it's added, because all of them together can take up
+/// hundreds of megabytes at their full size.
+struct AnimationFrames {
+    /// How many pixels big the animation is.
+    width: usize,
+    height: usize,
+    /// How many times each frame gets halved to have just enough pixels for the size it's drawn at.
+    halvings: usize,
+    max_frames: usize,
+    frames: Vec<Vec<u32>>,
+    frame_delays: Vec<f64>,
+    /// The frame that's being added, before it's shrunk.
+    full_frame: Vec<u32>,
+}
+
+impl AnimationFrames {
+    /// Prepares for the frames of an animation that's `width` x `height` pixels big and gets
+    /// drawn `drawn_size` pixels big, or keeps all of their pixels if that's `None`.
+    fn new(width: usize, height: usize, drawn_size: Option<(usize, usize)>) -> Result<Self, ImageError> {
+        let frame_pixels = checked_pixel_count(width, height)?;
+        Ok(Self {
+            width,
+            height,
+            halvings: drawn_size.map_or(0, |drawn_size| count_halvings((width, height), drawn_size)),
+            max_frames: (MAX_IMAGE_PIXELS / frame_pixels).clamp(1, MAX_IMAGE_FRAMES),
+            frames: Vec::new(),
+            frame_delays: Vec::new(),
+            full_frame: Vec::new(),
+        })
+    }
+
+    fn is_empty(&self) -> bool {
+        self.frames.is_empty()
+    }
+
+    /// Adds the next frame, which is shown for `delay` seconds, from its RGBA bytes.
+    fn push(&mut self, rgba: &[u8], delay: f64) -> Result<(), ImageError> {
+        if self.frames.len() >= self.max_frames {
+            return Err(ImageError::DimensionsTooLarge { width: self.width, height: self.height });
+        }
+        self.full_frame.clear();
+        self.full_frame.extend(
+            rgba.chunks_exact(4).map(|rgba| u32::from_be_bytes([rgba[3], rgba[0], rgba[1], rgba[2]])),
+        );
+        self.frames.push(shrink_texels(&self.full_frame, (self.width, self.height), self.halvings));
+        self.frame_delays.push(delay);
+        Ok(())
+    }
+
+    /// Packs the frames into an atlas texture that carries their delays as a [`TextureAnimation`].
+    /// A single frame becomes a still image instead.
+    fn into_image(mut self) -> Result<ImageBuffer, ImageError> {
+        let size = (self.width, self.height);
+        let (width, height) = (0..self.halvings).fold(size, |size, _| halve_size(size));
+        let natural_size = (self.halvings > 0).then_some(size);
+        let num_frames = self.frames.len();
+        if num_frames == 1 {
+            return Ok(ImageBuffer {
+                width,
+                height,
+                data: self.frames.remove(0),
+                animation: None,
+                max_level: None,
+                natural_size,
+            });
+        }
+
+        let (atlas_width, atlas_height) = animation_atlas_layout(num_frames, width, height)?;
+        let columns = atlas_width / width;
+        let mut data = vec![0; atlas_width * atlas_height];
+        for (index, frame) in self.frames.into_iter().enumerate() {
+            let first_texel = (index / columns) * height * atlas_width + (index % columns) * width;
+            for (y, row) in frame.chunks_exact(width).enumerate() {
+                let start = first_texel + y * atlas_width;
+                data[start..start + width].copy_from_slice(row);
+            }
+        }
+        Ok(ImageBuffer {
+            width: atlas_width,
+            height: atlas_height,
+            data,
+            animation: Some(TextureAnimation { width, height, num_frames, frame_delays: self.frame_delays }),
+            max_level: None,
+            natural_size,
+        })
+    }
+}
+
 impl ImageBuffer {
     pub fn new(in_data: &[u8], width: usize, height: usize) -> Result<ImageBuffer, ImageError> {
         let pixels = checked_pixel_count(width, height)?;
@@ -457,6 +563,12 @@ impl ImageBuffer {
     }
 
     pub fn from_png(data: &[u8]) -> Result<Self, ImageError> {
+        Self::decode_png(data, None)
+    }
+
+    /// Decodes a PNG. The frames of an animated one are shrunk to have just enough pixels
+    /// to be drawn `drawn_size` pixels big, unless that's `None`.
+    fn decode_png(data: &[u8], drawn_size: Option<(usize, usize)>) -> Result<Self, ImageError> {
         let cursor = ZCursor::new(data);
         // 16-bit PNGs (e.g. HDR iPhone screenshots) decode as u16 and fail our u8 path; strip to 8-bit.
         let mut decoder = PngDecoder::new_with_options(cursor, png_decoder_options());
@@ -470,7 +582,7 @@ impl ImageBuffer {
         checked_pixel_count(width, height)?;
 
         if decoder.is_animated() {
-            return Self::decode_animated_png(&mut decoder);
+            return Self::decode_animated_png(&mut decoder, drawn_size);
         }
 
         let image = decoder.decode()?;
@@ -488,6 +600,7 @@ impl ImageBuffer {
     /// (blending it, then disposing of it), and packs those into an atlas like GIF/WebP.
     fn decode_animated_png<T: makepad_zune_png::makepad_zune_core::bytestream::ZByteReaderTrait>(
         decoder: &mut PngDecoder<T>,
+        drawn_size: Option<(usize, usize)>,
     ) -> Result<ImageBuffer, ImageError> {
         let colorspace =
             decoder
@@ -502,11 +615,8 @@ impl ImageBuffer {
                     "Failed to get animated PNG image dimensions",
                 )))?;
         let num_components = colorspace.num_components();
-        let frame_pixels = checked_pixel_count(width, height)?;
-        let max_frames = (MAX_IMAGE_PIXELS / frame_pixels).max(1).min(MAX_IMAGE_FRAMES);
-        let mut canvas = vec![0u8; frame_pixels * IMAGE_RGBA_BYTES_PER_PIXEL];
-        let mut frames = Vec::new();
-        let mut frame_delays = Vec::new();
+        let mut frames = AnimationFrames::new(width, height, drawn_size)?;
+        let mut canvas = vec![0u8; width * height * IMAGE_RGBA_BYTES_PER_PIXEL];
 
         while decoder.more_frames() {
             decoder.decode_headers()?;
@@ -517,9 +627,6 @@ impl ImageBuffer {
             // A default image that isn't part of the animation is only there for viewers without APNG support.
             if !frame.is_part_of_seq {
                 continue;
-            }
-            if frames.len() >= max_frames {
-                return Err(ImageError::DimensionsTooLarge { width, height });
             }
             if frame.width == 0
                 || frame.height == 0
@@ -553,10 +660,9 @@ impl ImageBuffer {
                     }
                 }
             }
-            frames.push(canvas.clone());
             // A delay denominator of 0 means hundredths of a second.
             let delay_denom = if frame.delay_denom == 0 { 100 } else { frame.delay_denom };
-            frame_delays.push(f64::from(frame.delay_num) / f64::from(delay_denom));
+            frames.push(&canvas, f64::from(frame.delay_num) / f64::from(delay_denom))?;
 
             match (frame.dispose_op, previous_canvas) {
                 (DisposeOp::None, _) => {}
@@ -570,23 +676,27 @@ impl ImageBuffer {
             }
         }
 
-        match frames.len() {
-            0 => Err(ImageError::PngDecode(PngDecodeErrors::GenericStatic(
+        if frames.is_empty() {
+            return Err(ImageError::PngDecode(PngDecodeErrors::GenericStatic(
                 "Animated PNG had no frames",
-            ))),
-            1 => Self::new(&frames[0], width, height),
-            _ => Self::pack_animation_atlas(frames, frame_delays, width, height),
+            )));
         }
+        frames.into_image()
     }
 
     pub fn from_webp(data: &[u8]) -> Result<Self, ImageError> {
+        Self::decode_webp(data, None)
+    }
+
+    /// Decodes a WebP. The frames of an animated one are shrunk like in [`Self::decode_png()`].
+    fn decode_webp(data: &[u8], drawn_size: Option<(usize, usize)>) -> Result<Self, ImageError> {
         let cursor = std::io::Cursor::new(data);
         let mut decoder =
             WebPDecoder::new(std::io::BufReader::new(cursor)).map_err(ImageError::WebpDecode)?;
         decoder.set_memory_limit(MAX_IMAGE_PIXELS * 4);
         let (width, height) = decoder.dimensions();
         let (width, height) = (width as usize, height as usize);
-        let frame_pixels = checked_pixel_count(width, height)?;
+        checked_pixel_count(width, height)?;
         let buf_size = decoder
             .output_buffer_size()
             .filter(|&len| len <= MAX_IMAGE_DECODED_BYTES)
@@ -604,9 +714,9 @@ impl ImageBuffer {
         // so we just collect each composited frame (as RGBA) and its delay, then
         // pack them into an animation atlas like GIF/APNG.
         let has_alpha = decoder.has_alpha();
-        let max_frames = (MAX_IMAGE_PIXELS / frame_pixels).max(1).min(MAX_IMAGE_FRAMES);
+        let mut frames = AnimationFrames::new(width, height, drawn_size)?;
         let num_frames = decoder.num_frames() as usize;
-        if num_frames > max_frames {
+        if num_frames > frames.max_frames {
             return Err(ImageError::DimensionsTooLarge { width, height });
         }
         // Browsers ignore the file's background color and clear disposed frames to transparent.
@@ -615,34 +725,34 @@ impl ImageBuffer {
             .set_background_color([0, 0, 0, 0])
             .map_err(ImageError::WebpDecode)?;
         decoder.reset_animation();
-        let mut frames: Vec<Vec<u8>> = Vec::new();
-        let mut frame_delays: Vec<f64> = Vec::new();
+        let mut buf = vec![0u8; buf_size];
         for _ in 0..num_frames {
-            let mut buf = vec![0u8; buf_size];
             match decoder.read_frame(&mut buf) {
                 Ok(delay_ms) => {
-                    if frames.len() >= max_frames {
-                        return Err(ImageError::DimensionsTooLarge { width, height });
+                    let delay = if delay_ms == 0 { 0.1 } else { f64::from(delay_ms) * 0.001 };
+                    if has_alpha {
+                        frames.push(&buf, delay)?;
+                    } else {
+                        frames.push(&rgb_to_rgba(&buf), delay)?;
                     }
-                    frame_delays
-                        .push(if delay_ms == 0 { 0.1 } else { f64::from(delay_ms) * 0.001 });
-                    frames.push(if has_alpha { buf } else { rgb_to_rgba(&buf) });
                 }
                 Err(WebpDecodeErrors::NoMoreFrames) => break,
                 Err(err) => return Err(ImageError::WebpDecode(err)),
             }
         }
 
-        if frames.len() >= 2 {
-            Self::pack_animation_atlas(frames, frame_delays, width, height)
-        } else if let Some(frame) = frames.first() {
-            Self::new(frame, width, height)
-        } else {
-            Err(ImageError::WebpDecode(WebpDecodeErrors::NoMoreFrames))
+        if frames.is_empty() {
+            return Err(ImageError::WebpDecode(WebpDecodeErrors::NoMoreFrames));
         }
+        frames.into_image()
     }
 
     pub fn from_gif(data: &[u8]) -> Result<Self, ImageError> {
+        Self::decode_gif(data, None)
+    }
+
+    /// Decodes a GIF. The frames of an animated one are shrunk like in [`Self::decode_png()`].
+    fn decode_gif(data: &[u8], drawn_size: Option<(usize, usize)>) -> Result<Self, ImageError> {
         let mut options = DecodeOptions::new();
         options.set_color_output(ColorOutput::RGBA);
         let mut decoder = options
@@ -650,16 +760,10 @@ impl ImageBuffer {
             .map_err(ImageError::GifDecode)?;
         let width = decoder.width() as usize;
         let height = decoder.height() as usize;
-        let frame_pixels = checked_pixel_count(width, height)?;
-        let max_frames = (MAX_IMAGE_PIXELS / frame_pixels).max(1).min(MAX_IMAGE_FRAMES);
-        let mut frames = Vec::new();
-        let mut frame_delays = Vec::new();
-        let mut canvas = vec![0u8; frame_pixels * IMAGE_RGBA_BYTES_PER_PIXEL];
+        let mut frames = AnimationFrames::new(width, height, drawn_size)?;
+        let mut canvas = vec![0u8; width * height * IMAGE_RGBA_BYTES_PER_PIXEL];
 
         while let Some(frame) = decoder.read_next_frame().map_err(ImageError::GifDecode)? {
-            if frames.len() >= max_frames {
-                return Err(ImageError::DimensionsTooLarge { width, height });
-            }
             let delay = if frame.delay == 0 {
                 0.1
             } else {
@@ -689,8 +793,7 @@ impl ImageBuffer {
                 }
             }
 
-            frames.push(canvas.clone());
-            frame_delays.push(delay);
+            frames.push(&canvas, delay)?;
 
             match frame.dispose {
                 DisposalMethod::Background => {
@@ -718,113 +821,29 @@ impl ImageBuffer {
             }
         }
 
-        if frames.len() <= 1 {
-            let rgba = frames.first().map(Vec::as_slice).unwrap_or(&canvas);
-            return Self::new(rgba, width, height);
+        if frames.is_empty() {
+            frames.push(&canvas, 0.0)?;
         }
-        Self::pack_animation_atlas(frames, frame_delays, width, height)
+        frames.into_image()
     }
 
-    /// Packs multi-frame animation `frames` (each a full-canvas RGBA buffer of
-    /// `width`x`height`) into a single horizontal-grid atlas texture carrying the
-    /// per-frame `frame_delays` as a [`TextureAnimation`].
-    fn pack_animation_atlas(
-        frames: Vec<Vec<u8>>,
-        frame_delays: Vec<f64>,
-        width: usize,
-        height: usize,
-    ) -> Result<ImageBuffer, ImageError> {
-        let (total_width, total_height) = animation_atlas_layout(frames.len(), width, height)?;
-        let mut final_buffer = ImageBuffer::default();
-        final_buffer.data.resize(total_width * total_height, 0);
-        final_buffer.width = total_width;
-        final_buffer.height = total_height;
-        final_buffer.animation = Some(TextureAnimation {
+    /// Shrinks this still image to as few pixels as it needs to be drawn `drawn_size` pixels big,
+    /// by halving it like a mip level.
+    fn shrink_to_drawn_size(self, drawn_size: (usize, usize)) -> ImageBuffer {
+        let natural_size = (self.width, self.height);
+        let halvings = count_halvings(natural_size, drawn_size);
+        if halvings == 0 {
+            return self;
+        }
+        let (width, height) = get_decoded_size(natural_size, drawn_size);
+        ImageBuffer {
             width,
             height,
-            num_frames: frames.len(),
-            frame_delays,
-        });
-        let mut cx = 0;
-        let mut cy = 0;
-        for frame in frames {
-            for y in 0..height {
-                for x in 0..width {
-                    let src = (y * width + x) * 4;
-                    let r = frame[src];
-                    let g = frame[src + 1];
-                    let b = frame[src + 2];
-                    let a = frame[src + 3];
-                    final_buffer.data[(y + cy) * total_width + (x + cx)] =
-                        ((a as u32) << 24) | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
-                }
-            }
-            cx += width;
-            if cx >= total_width {
-                cy += height;
-                cx = 0;
-            }
-        }
-        Ok(final_buffer)
-    }
-
-    /// Shrinks this image (or each frame of this animation) to as few pixels as it
-    /// needs to be drawn `drawn_size` pixels big, by halving it like a mip level.
-    fn shrink_to_drawn_size(self, drawn_size: (usize, usize)) -> Result<ImageBuffer, ImageError> {
-        let frame_size = self.animation.as_ref()
-            .map_or((self.width, self.height), |animation| (animation.width, animation.height));
-        let halvings = count_halvings(frame_size, drawn_size);
-        if halvings == 0 {
-            return Ok(self);
-        }
-        let shrunk_size = get_decoded_size(frame_size, drawn_size);
-        let shrink_frame = |first_texel: usize| {
-            let mut texels = halve_texels(&self.data[first_texel..], self.width, frame_size);
-            let mut size = halve_size(frame_size);
-            for _ in 1..halvings {
-                texels = halve_texels(&texels, size.0, size);
-                size = halve_size(size);
-            }
-            texels
-        };
-        let Some(animation) = &self.animation else {
-            return Ok(ImageBuffer {
-                width: shrunk_size.0,
-                height: shrunk_size.1,
-                data: shrink_frame(0),
-                animation: None,
-                max_level: None,
-                natural_size: Some(frame_size),
-            });
-        };
-
-        // Pack the shrunk frames into a smaller atlas, in the same order.
-        let (atlas_width, atlas_height) =
-            animation_atlas_layout(animation.num_frames, shrunk_size.0, shrunk_size.1)?;
-        let columns = self.width / frame_size.0;
-        let shrunk_columns = atlas_width / shrunk_size.0;
-        let mut data = vec![0; atlas_width * atlas_height];
-        for frame in 0..animation.num_frames {
-            let first_texel = (frame / columns) * frame_size.1 * self.width + (frame % columns) * frame_size.0;
-            let shrunk_first_texel = (frame / shrunk_columns) * shrunk_size.1 * atlas_width
-                + (frame % shrunk_columns) * shrunk_size.0;
-            for (y, row) in shrink_frame(first_texel).chunks_exact(shrunk_size.0).enumerate() {
-                let start = shrunk_first_texel + y * atlas_width;
-                data[start..start + shrunk_size.0].copy_from_slice(row);
-            }
-        }
-        Ok(ImageBuffer {
-            width: atlas_width,
-            height: atlas_height,
-            data,
-            animation: Some(TextureAnimation {
-                width: shrunk_size.0,
-                height: shrunk_size.1,
-                ..animation.clone()
-            }),
+            data: shrink_texels(&self.data, natural_size, halvings),
+            animation: None,
             max_level: None,
-            natural_size: Some(frame_size),
-        })
+            natural_size: Some(natural_size),
+        }
     }
 
     pub fn from_jpg(data: &[u8]) -> Result<Self, ImageError> {
@@ -882,8 +901,22 @@ impl ImageBuffer {
     }
 }
 
+/// How many bytes of decoded images stay cached while nothing shows them,
+/// in case they're shown again soon.
+pub(crate) const MAX_UNUSED_IMAGE_BYTES: usize = if cfg!(any(target_os = "android", target_os = "ios", target_arch = "wasm32")) {
+    64 * 1024 * 1024
+} else {
+    128 * 1024 * 1024
+};
+
 pub enum ImageCacheEntry {
-    Loaded(Texture),
+    Loaded {
+        texture: Texture,
+        /// How many bytes its pixels take up, not counting its mipmaps.
+        num_bytes: usize,
+        /// When it was last requested or shown, as a value of `ImageCache::num_uses`.
+        last_used: u64,
+    },
     Loading(usize, usize),
     /// It couldn't be decoded, for the given reason.
     Failed(Arc<ImageError>),
@@ -907,6 +940,8 @@ pub struct ImageCache {
     /// Images evicted while a decode of them was on its way. That decode still gets cached when
     /// it lands (for anything waiting on it), and then evicted when the next decode lands.
     evicted_while_decoding: HashSet<PathBuf>,
+    /// Counts up whenever a loaded image is used, to tell which ones weren't for the longest time.
+    num_uses: u64,
 }
 
 impl Default for ImageCache {
@@ -927,23 +962,26 @@ impl ImageCache {
             pending_http_requests: HashMap::new(),
             pending_decodes: HashMap::new(),
             evicted_while_decoding: HashSet::new(),
+            num_uses: 0,
         }
     }
 
-    /// Insert a freshly-loaded texture, then bound the cache size if it has grown too large.
-    pub fn insert_loaded(&mut self, image_path: PathBuf, texture: Texture) {
-        self.map.insert(image_path, ImageCacheEntry::Loaded(texture));
+    /// Insert a freshly-loaded texture with `num_bytes` of pixels, then bound the cache size
+    /// if it has grown too large.
+    pub fn insert_loaded(&mut self, image_path: PathBuf, texture: Texture, num_bytes: usize) {
+        self.num_uses += 1;
+        let last_used = self.num_uses;
+        self.map.insert(image_path, ImageCacheEntry::Loaded { texture, num_bytes, last_used });
         self.evict_loaded_if_oversized();
     }
 
     /// Forget one path, returning the entry it held (`None` if it held none).
     ///
-    /// The size cap below counts ENTRIES, not bytes: 512 thumbnails and 512
-    /// forty-megapixel photographs look the same to it, and the second costs
-    /// gigabytes. An app that knows it is done with an image — a viewer whose
-    /// panel just closed, say — hands it back here rather than waiting for a
-    /// cap that may never be reached. Prefer [`evict_image_from_cache`],
-    /// which also releases the pixels behind the entry.
+    /// The size cap below counts ENTRIES, not bytes, and `evict_unused_images()`
+    /// still keeps some images that nothing shows. An app that knows it is done
+    /// with an image — a viewer whose panel just closed, say — hands it back here
+    /// rather than waiting for a cap that may never be reached. Prefer
+    /// [`evict_image_from_cache`], which also releases the pixels behind the entry.
     pub fn evict(&mut self, image_path: &Path) -> Option<ImageCacheEntry> {
         if self.pending_decodes.contains_key(image_path) {
             self.evicted_while_decoding.insert(image_path.into());
@@ -955,22 +993,27 @@ impl ImageCache {
     /// their own clone of any texture they're currently displaying (via `set_texture`), so
     /// eviction never affects a visible image — a later *fresh* request for an evicted path
     /// simply re-loads it. In-flight `Loading` entries are preserved so decode work isn't
-    /// orphaned. There is no per-entry access timestamp, so eviction order is unspecified; the
-    /// cap is generous enough that this rarely triggers in practice.
+    /// orphaned. Images that nothing shows go first, starting with the ones that weren't used
+    /// for the longest time.
     fn evict_loaded_if_oversized(&mut self) {
         if self.map.len() <= Self::MAX_ENTRIES {
             return;
         }
         let excess = self.map.len() - (Self::MAX_ENTRIES * 3 / 4);
-        let to_remove: Vec<PathBuf> = self
+        let mut evictable: Vec<(bool, u64, PathBuf)> = self
             .map
             .iter()
-            .filter(|(_, e)| !matches!(e, ImageCacheEntry::Loading(..)))
-            .map(|(k, _)| k.clone())
-            .take(excess)
+            .filter_map(|(image_path, entry)| match entry {
+                ImageCacheEntry::Loaded { texture, last_used, .. } => {
+                    Some((texture.readers() > 1, *last_used, image_path.clone()))
+                }
+                ImageCacheEntry::Loading(..) => None,
+                ImageCacheEntry::Failed(_) => Some((false, 0, image_path.clone())),
+            })
             .collect();
-        for k in to_remove {
-            self.map.remove(&k);
+        evictable.sort_unstable();
+        for (_, _, image_path) in evictable.into_iter().take(excess) {
+            self.map.remove(&image_path);
         }
     }
 }
@@ -1336,18 +1379,19 @@ fn decode_image_buffer(
         .ok_or(ImageError::UnsupportedFormat)?;
     let buffer = match format {
         "jpg" => ImageBuffer::from_jpg(data),
-        "png" => ImageBuffer::from_png(data),
-        "webp" => ImageBuffer::from_webp(data),
-        "gif" => ImageBuffer::from_gif(data),
+        "png" => ImageBuffer::decode_png(data, drawn_size),
+        "webp" => ImageBuffer::decode_webp(data, drawn_size),
+        "gif" => ImageBuffer::decode_gif(data, drawn_size),
         "bmp" => ImageBuffer::from_bmp(data),
         "qoi" => ImageBuffer::from_qoi(data),
         "ico" => ImageBuffer::from_ico(data),
         _ => Err(ImageError::UnsupportedFormat),
     }?;
-    match drawn_size {
-        Some(drawn_size) => buffer.shrink_to_drawn_size(drawn_size),
-        None => Ok(buffer),
-    }
+    Ok(match drawn_size {
+        // The frames of an animation have already been shrunk while it was decoded.
+        Some(drawn_size) if buffer.animation.is_none() => buffer.shrink_to_drawn_size(drawn_size),
+        _ => buffer,
+    })
 }
 
 /// Applies the EXIF orientation found in an already-decoded image's raw `exif`
@@ -2093,12 +2137,12 @@ mod tests {
         let clear = [0, 0, 0, 0];
         let rows = [[red, red, blue, blue], [red, red, blue, blue], [clear, red, clear, clear]];
         let data: Vec<u8> = rows.iter().flatten().flatten().copied().collect();
-        let image = ImageBuffer::new(&data, 4, 3).unwrap().shrink_to_drawn_size((2, 2)).unwrap();
+        let image = ImageBuffer::new(&data, 4, 3).unwrap().shrink_to_drawn_size((2, 2));
         assert_eq!((image.width, image.height, image.natural_size), (2, 2, Some((4, 3))));
         // A transparent pixel lowers the alpha but doesn't darken the color.
         assert_eq!(image.data, vec![0xffff0000, 0xff0000ff, 0x7fff0000, 0x00000000]);
 
-        let image = ImageBuffer::new(&data, 4, 3).unwrap().shrink_to_drawn_size((3, 3)).unwrap();
+        let image = ImageBuffer::new(&data, 4, 3).unwrap().shrink_to_drawn_size((3, 3));
         assert_eq!((image.width, image.height, image.natural_size), (4, 3, None));
     }
 
@@ -2156,8 +2200,7 @@ mod tests {
         let path = Path::new("photo.png");
         let mut shrunk = ImageBuffer::new(&[0; 2 * 2 * 4], 2, 2).unwrap();
         shrunk.natural_size = Some((8, 8));
-        let texture = shrunk.into_new_texture(&mut cx);
-        cx.get_global::<ImageCache>().insert_loaded(path.into(), texture);
+        cache_decoded_image(&mut cx, path, shrunk);
         assert!(is_loaded(get_cached_load_result(&mut cx, path, Some((2, 2)))));
         assert!(get_cached_load_result(&mut cx, path, Some((3, 3))).is_none());
         assert!(get_cached_load_result(&mut cx, path, None).is_none());
@@ -2188,6 +2231,90 @@ mod tests {
         process_async_image_load(&mut cx, other_path, Ok(decoded()));
         assert!(load_image_from_cache(&mut cx, path).is_none());
         assert!(load_image_from_cache(&mut cx, other_path).is_some());
+    }
+
+    /// An image whose pixels take up 1 MiB.
+    fn one_mebibyte_image() -> ImageBuffer {
+        ImageBuffer::new(&vec![0; 512 * 512 * 4], 512, 512).unwrap()
+    }
+
+    fn cached_paths(cx: &mut Cx) -> Vec<String> {
+        let mut paths: Vec<String> = cx.get_global::<ImageCache>()
+            .map
+            .keys()
+            .map(|path| path.display().to_string())
+            .collect();
+        paths.sort();
+        paths
+    }
+
+    #[test]
+    fn images_that_nothing_shows_are_evicted_once_they_take_up_too_much() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        ensure_image_cache(&mut cx);
+        let shown = cache_decoded_image(&mut cx, Path::new("shown"), one_mebibyte_image());
+        for path in ["a", "b", "c", "d"] {
+            cache_decoded_image(&mut cx, Path::new(path), one_mebibyte_image());
+        }
+        cache_decoded_image(&mut cx, Path::new("avatar"), ImageBuffer::new(&[0; 4], 1, 1).unwrap());
+        evict_unused_images(&mut cx, 5 * 1024 * 1024);
+        assert_eq!(cached_paths(&mut cx), ["a", "avatar", "b", "c", "d", "shown"]);
+
+        // This one was just requested again, so the two before it were unused for longer.
+        load_image_from_cache(&mut cx, Path::new("a"));
+        evict_unused_images(&mut cx, 2 * 1024 * 1024);
+        assert_eq!(cached_paths(&mut cx), ["a", "avatar", "d", "shown"]);
+
+        // It stays for the decode with more pixels that's on its way.
+        cx.get_global::<ImageCache>()
+            .pending_decodes
+            .insert("a".into(), PendingDecode { natural_size: (1024, 1024), drawn_size: None });
+        evict_unused_images(&mut cx, 4096);
+        assert_eq!(cached_paths(&mut cx), ["a", "avatar", "shown"]);
+        assert!(!has_forgotten_image(&mut cx, Path::new("a")));
+        assert!(has_forgotten_image(&mut cx, Path::new("d")));
+
+        drop(shown);
+        evict_unused_images(&mut cx, 4096);
+        assert_eq!(cached_paths(&mut cx), ["a", "avatar"]);
+    }
+
+    #[test]
+    fn the_entry_cap_evicts_images_that_nothing_shows_first() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        ensure_image_cache(&mut cx);
+        let tiny_image = || ImageBuffer::new(&[0; 4], 1, 1).unwrap();
+        let _shown = cache_decoded_image(&mut cx, Path::new("shown"), tiny_image());
+        for i in 0..ImageCache::MAX_ENTRIES {
+            cache_decoded_image(&mut cx, &PathBuf::from(format!("{i}")), tiny_image());
+        }
+        let cached_paths = cached_paths(&mut cx);
+        assert_eq!(cached_paths.len(), ImageCache::MAX_ENTRIES * 3 / 4);
+        assert!(cached_paths.contains(&"shown".into()));
+        assert!(!cached_paths.contains(&"0".into()));
+        assert!(cached_paths.contains(&format!("{}", ImageCache::MAX_ENTRIES - 1)));
+    }
+
+    #[test]
+    fn an_image_that_the_gpu_lost_is_decoded_again() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        ensure_image_cache(&mut cx);
+        let path = Path::new("photo.png");
+        let lost_texture = cache_decoded_image(&mut cx, path, one_mebibyte_image());
+        lost_texture.drop_pixels_once_uploaded(&mut cx);
+        assert!(has_enough_pixels(&mut cx, &lost_texture, Some((512, 512))));
+        // Its pixels were dropped after they were uploaded, but now need to be uploaded again.
+        if let TextureFormat::VecBGRAu8_32 { data, .. } | TextureFormat::VecMipBGRAu8_32 { data, .. } = lost_texture.get_format(&mut cx) {
+            *data = None;
+        }
+        assert!(lost_texture.has_lost_pixels(&cx));
+        assert!(!has_enough_pixels(&mut cx, &lost_texture, Some((1, 1))));
+        assert!(get_cached_load_result(&mut cx, path, Some((1, 1))).is_none());
+
+        process_async_image_load(&mut cx, path, Ok(one_mebibyte_image()));
+        let texture = load_image_from_cache(&mut cx, path).unwrap();
+        assert!(texture != lost_texture);
+        assert!(has_enough_pixels(&mut cx, &texture, Some((512, 512))));
     }
 
     #[test]
@@ -2301,6 +2428,14 @@ pub fn ensure_image_cache(cx: &mut Cx) {
     ensure_image_cache_inner(cx);
 }
 
+/// Makes a texture with the pixels of a decoded image, and caches it for the given `image_path`.
+fn cache_decoded_image(cx: &mut Cx, image_path: &Path, image: ImageBuffer) -> Texture {
+    let num_bytes = image.width * image.height * IMAGE_RGBA_BYTES_PER_PIXEL;
+    let texture = image.into_new_texture(cx);
+    cx.get_global::<ImageCache>().insert_loaded(image_path.into(), texture.clone(), num_bytes);
+    texture
+}
+
 pub fn process_async_image_load(
     cx: &mut Cx,
     image_path: &Path,
@@ -2323,14 +2458,15 @@ pub fn process_async_image_load(
     if let Ok(data) = result {
         let width = data.width;
         let height = data.height;
-        let cached_texture = load_image_from_cache(cx, image_path);
+        let cached_texture = load_image_from_cache(cx, image_path)
+            .filter(|texture| !texture.has_lost_pixels(cx));
         // A smaller decode that lands after a bigger one doesn't replace it.
         let cached_size = cached_texture.as_ref().and_then(|texture| texture.get_format(cx).vec_width_height());
         let texture = match cached_texture {
             Some(cached_texture) if cached_size.is_some_and(|(w, h)| w * h >= width * height) => cached_texture,
             _ => {
                 let upload_start = decode_timing_start();
-                let texture = data.into_new_texture(cx);
+                let texture = cache_decoded_image(cx, image_path, data);
                 if image_decode_debug_enabled() {
                     if let Some(upload_start) = upload_start {
                         log!(
@@ -2349,8 +2485,6 @@ pub fn process_async_image_load(
                         );
                     }
                 }
-                cx.get_global::<ImageCache>()
-                    .insert_loaded(image_path.into(), texture.clone());
                 texture
             }
         };
@@ -2410,7 +2544,7 @@ pub fn evict_image_from_cache(cx: &mut Cx, image_path: &Path) -> bool {
     let Some(entry) = cx.get_global::<ImageCache>().evict(image_path) else {
         return false;
     };
-    if let ImageCacheEntry::Loaded(texture) = entry {
+    if let ImageCacheEntry::Loaded { texture, .. } = entry {
         let is_last_handle = texture.readers() == 1;
         // The decoded pixels; the slot itself goes when `texture` drops.
         match texture.get_format(cx) {
@@ -2430,12 +2564,79 @@ pub fn evict_image_from_cache(cx: &mut Cx, image_path: &Path) -> bool {
     true
 }
 
+/// Evicts the images that weren't used for the longest time until the ones that nothing shows
+/// take up at most `max_bytes`.
+///
+/// This must run once everything is drawn, since an image counts as shown while something
+/// other than the cache holds on to its texture.
+pub(crate) fn evict_unused_images(cx: &mut Cx, max_bytes: usize) {
+    if !cx.has_global::<ImageCache>() {
+        return;
+    }
+    let loaded_bytes: usize = cx.get_global::<ImageCache>().map.values()
+        .map(|entry| match entry {
+            ImageCacheEntry::Loaded { num_bytes, .. } => *num_bytes,
+            _ => 0,
+        })
+        .sum();
+    if loaded_bytes <= max_bytes {
+        return;
+    }
+
+    // A draw list that was dropped doesn't show its textures anymore.
+    cx.draw_lists.release_bindings_of_dropped_lists();
+
+    // Small images like avatars are only limited by how many of them the cache holds.
+    let min_image_bytes = max_bytes / ImageCache::MAX_ENTRIES;
+    let cache = cx.get_global::<ImageCache>();
+    cache.num_uses += 1;
+    let mut unused_images = Vec::new();
+    let mut unused_bytes = 0;
+    for (image_path, entry) in &mut cache.map {
+        let ImageCacheEntry::Loaded { texture, num_bytes, last_used } = entry else { continue };
+        if *num_bytes < min_image_bytes {
+            continue;
+        }
+        if texture.readers() > 1 || cache.pending_decodes.contains_key(image_path) {
+            *last_used = cache.num_uses;
+        } else {
+            unused_bytes += *num_bytes;
+            unused_images.push((*last_used, *num_bytes, image_path));
+        }
+    }
+    unused_images.sort_unstable();
+    let mut image_paths = Vec::new();
+    for (_, num_bytes, image_path) in unused_images {
+        if unused_bytes <= max_bytes {
+            break;
+        }
+        unused_bytes -= num_bytes;
+        image_paths.push(image_path.clone());
+    }
+    for image_path in image_paths {
+        evict_image_from_cache(cx, &image_path);
+    }
+}
+
 pub fn load_image_from_cache(cx: &mut Cx, image_path: &Path) -> Option<Texture> {
     ensure_image_cache_inner(cx);
-    match cx.get_global::<ImageCache>().map.get(image_path) {
-        Some(ImageCacheEntry::Loaded(texture)) => Some(texture.clone()),
+    let cache = cx.get_global::<ImageCache>();
+    match cache.map.get_mut(image_path) {
+        Some(ImageCacheEntry::Loaded { texture, last_used, .. }) => {
+            cache.num_uses += 1;
+            *last_used = cache.num_uses;
+            Some(texture.clone())
+        }
         _ => None,
     }
+}
+
+/// Returns whether the cache has nothing at all for the image at `image_path`, e.g., because it was evicted.
+/// Anything that's still waiting for that image then has to load it again.
+pub fn has_forgotten_image(cx: &mut Cx, image_path: &Path) -> bool {
+    ensure_image_cache_inner(cx);
+    let cache = cx.get_global::<ImageCache>();
+    !cache.map.contains_key(image_path) && !cache.pending_decodes.contains_key(image_path)
 }
 
 /// Returns the reason why the image at `image_path` couldn't be decoded, if we tried that before.
@@ -2542,9 +2743,7 @@ where
                 .or_insert_with(|| ImageCacheEntry::Failed(error.clone()));
             ImageError::DecodeFailed(error)
         })?;
-        let texture = image.into_new_texture(cx);
-        cx.get_global::<ImageCache>()
-            .insert_loaded(image_path.into(), texture);
+        cache_decoded_image(cx, image_path, image);
         return Ok(AsyncLoadResult::Loaded);
     }
 
@@ -2572,7 +2771,7 @@ fn get_cached_load_result(cx: &mut Cx, image_path: &Path, drawn_size: Option<(us
     let cache = cx.get_global::<ImageCache>();
     let pending_decode = cache.pending_decodes.get(image_path).copied();
     let cached_texture = match cache.map.get(image_path) {
-        Some(ImageCacheEntry::Loaded(texture)) => Some(texture.clone()),
+        Some(ImageCacheEntry::Loaded { texture, .. }) => Some(texture.clone()),
         // It's still being fetched, so it'll be decoded with all of its pixels.
         Some(ImageCacheEntry::Loading(w, h)) if pending_decode.is_none() => {
             return Some(AsyncLoadResult::Loading(*w, *h));
@@ -2873,10 +3072,8 @@ pub trait ImageCacheImpl {
         image_path: &Path,
     ) -> Result<(), ImageError> {
         let image = decode_image_buffer(image_path, data, None)?;
-        let texture = image.into_new_texture(cx);
         ensure_image_cache(cx);
-        cx.get_global::<ImageCache>()
-            .insert_loaded(image_path.into(), texture.clone());
+        let texture = cache_decoded_image(cx, image_path, image);
         self.set_texture(Some(texture), id);
         Ok(())
     }

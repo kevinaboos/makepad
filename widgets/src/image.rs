@@ -963,6 +963,22 @@ impl Image {
             self.encoded_image = None;
             return DrawStep::done();
         }
+        // An image that was evicted before we got it or that the GPU lost has to be loaded again.
+        let must_load_again = match &self.async_image_path {
+            Some(image_path) => has_forgotten_image(cx, image_path),
+            None => self.texture.as_ref().is_some_and(|texture| texture.has_lost_pixels(cx)),
+        };
+        if let Some(encoded_image) = self.encoded_image.as_mut() {
+            if must_load_again {
+                encoded_image.drawn_size = None;
+            }
+            // Since we can do that, its pixels don't have to stay in main memory.
+            if let Some(texture) = self.texture.as_ref()
+                .filter(|_| self.texture_async_source.as_ref() == Some(&encoded_image.image_path))
+            {
+                texture.drop_pixels_once_uploaded(cx);
+            }
+        }
         // When it's cropped to fill its rect, the whole image is drawn bigger than that rect.
         let rect = self.draw_bg.area().rect(cx);
         let drawn_width = (rect.size.x * dpi / self.draw_bg.fit_scale.x as f64).ceil();

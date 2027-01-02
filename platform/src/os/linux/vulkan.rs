@@ -6115,6 +6115,13 @@ impl CxVulkan {
             if !cxtexture.format.is_vec() {
                 return Ok(());
             }
+            // We have to upload all of it if this device has no image for it (anymore).
+            if cxtexture.drops_uploaded_pixels && !self.textures.contains_key(&texture_key) {
+                cxtexture.set_updated(TextureUpdated::Full);
+            }
+            if cxtexture.has_lost_pixels() {
+                return Ok(());
+            }
             let alloc_changed = cxtexture.alloc_vec();
             let updated = cxtexture.take_updated();
             let (width, height, layers, is_cube, format) =
@@ -6276,6 +6283,7 @@ impl CxVulkan {
         if let Some(texture) = self.textures.get_mut(&texture_key) {
             texture.layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
         }
+        cx.textures[texture_id].drop_uploaded_pixels();
 
         Ok(())
     }

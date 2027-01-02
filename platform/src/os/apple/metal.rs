@@ -5823,6 +5823,7 @@ impl CxTexture {
         self.os.vec_fresh = false;
         enc.used.push(staging);
         enc.bytes = enc.bytes.saturating_add(staging_len as u64);
+        self.drop_uploaded_pixels();
         staging_len as u64
     }
 

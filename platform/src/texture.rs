@@ -1074,6 +1074,27 @@ impl CxTexture {
             _ => true,
         }
     }
+
+    /// See [`Texture::has_lost_pixels()`]. A backend has nothing to upload then, so it leaves `updated` as it is.
+    pub(crate) fn has_lost_pixels(&self) -> bool {
+        self.drops_uploaded_pixels && match &self.format {
+            TextureFormat::VecBGRAu8_32 { data, updated, .. }
+            | TextureFormat::VecMipBGRAu8_32 { data, updated, .. } => data.is_none() && !updated.is_empty(),
+            _ => false,
+        }
+    }
+
+    /// Frees the pixels in main memory once a backend has uploaded all of them, if we don't need to keep them.
+    #[allow(unused)]
+    pub(crate) fn drop_uploaded_pixels(&mut self) {
+        if !self.drops_uploaded_pixels {
+            return;
+        }
+        if let TextureFormat::VecBGRAu8_32 { data, .. } | TextureFormat::VecMipBGRAu8_32 { data, .. } = &mut self.format {
+            *data = None;
+        }
+    }
+
     #[allow(unused)]
     pub(crate) fn take_initial(&mut self) -> bool {
         let initial = self.initial();
@@ -1507,6 +1528,22 @@ impl Texture {
         cx.textures[self.texture_id()].natural_size
     }
 
+    /// Drops this texture's pixels from main memory as soon as the GPU has its own copy of them.
+    ///
+    /// Only use this for an image that you can load again, because a GPU can lose its copy,
+    /// e.g., when its driver restarts on Windows. [`Texture::has_lost_pixels()`] tells when that happened.
+    ///
+    /// WebGL and gpusim keep the pixels anyway, since they still read them after the upload.
+    pub fn drop_pixels_once_uploaded(&self, cx: &mut Cx) {
+        cx.textures[self.texture_id()].drops_uploaded_pixels = true;
+    }
+
+    /// Returns whether the GPU lost its copy of this texture's pixels after we dropped ours,
+    /// so this texture draws nothing until its image is loaded again.
+    pub fn has_lost_pixels(&self, cx: &Cx) -> bool {
+        cx.textures[self.texture_id()].has_lost_pixels()
+    }
+
     /// Mark a render target as an application-held cache (see
     /// `CxTexture::retained_render_target`).
     pub fn set_retained_render_target(&self, cx: &mut Cx, retained: bool) {
@@ -1671,13 +1708,15 @@ pub struct CxTexture {
     /// This texture only grows by appending rows, and its shaders find texels by the texture's
     /// own size, so a backend can give it spare rows and upload just the new ones.
     pub(crate) is_append_only: bool,
+    /// See [`Texture::drop_pixels_once_uploaded()`].
+    pub(crate) drops_uploaded_pixels: bool,
     pub os: CxOsTexture,
     pub previous_platform_resource: Option<CxOsTexture>,
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{TextureFormat, TextureUpdated, TextureWrap};
+    use super::{CxTexture, TextureFormat, TextureUpdated, TextureWrap};
 
     #[test]
     fn frame_serials_are_monotonic_and_completion_is_bounded() {
@@ -1699,6 +1738,29 @@ mod tests {
         assert_eq!(serials.submit(), u64::MAX);
         serials.complete(u64::MAX);
         assert_eq!(serials.completed.load(Ordering::Acquire), u64::MAX);
+    }
+
+    #[test]
+    fn dropped_pixels_are_lost_once_they_need_another_upload() {
+        let mut texture = CxTexture {
+            format: TextureFormat::VecBGRAu8_32 {
+                width: 1,
+                height: 1,
+                data: Some(vec![0xff00_ff00]),
+                updated: TextureUpdated::Full,
+            },
+            drops_uploaded_pixels: true,
+            ..Default::default()
+        };
+        assert!(!texture.has_lost_pixels());
+        // A backend uploads them.
+        texture.take_updated();
+        texture.drop_uploaded_pixels();
+        assert!(matches!(texture.format, TextureFormat::VecBGRAu8_32 { data: None, .. }));
+        assert!(!texture.has_lost_pixels());
+        // The GPU lost its copy of them.
+        texture.set_updated(TextureUpdated::Full);
+        assert!(texture.has_lost_pixels());
     }
 
     #[test]

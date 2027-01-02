@@ -1307,6 +1307,17 @@ impl CxDrawListPool {
 }
 
 impl CxDrawListPool {
+    /// Lets go of the textures and uniform buffers that dropped draw lists still bind.
+    ///
+    /// Otherwise they'd stay alive until something else reuses the slots of those draw lists.
+    pub fn release_bindings_of_dropped_lists(&mut self) {
+        for index in 0..self.0.pool.len() {
+            if self.0.is_free(index) {
+                self.0.pool[index].draw_items.release_bindings();
+            }
+        }
+    }
+
     /// Clear every retained draw call's binding of the given textures and
     /// uniform buffers, wherever it lives. A hidden retained slot keeps its
     /// bindings until it activates again, so a resource its owner released
@@ -2271,6 +2282,17 @@ impl CxDrawItems {
         }
         // Only newly discarded slots need cleanup on the next recording.
         self.bindings_used = self.used;
+    }
+    /// Discard the bindings of every recorded call, because nothing draws this list anymore.
+    fn release_bindings(&mut self) {
+        for item in &mut self.buffer[..self.bindings_used] {
+            if let Some(call) = item.kind.draw_call_mut() {
+                call.texture_slots = Default::default();
+                call.uniform_buffer_slots = Default::default();
+            }
+            item.shared = None;
+        }
+        self.bindings_used = 0;
     }
     /// Binding changes backend residency/uniform stamps, never instance
     /// dirtiness or child topology. Upload/recording mutations use IndexMut.
@@ -3263,6 +3285,26 @@ mod uniform_generation_tests {
             uniforms_gen,
             turtle_depth: 0.0,
         }
+    }
+
+    #[test]
+    fn a_dropped_list_lets_go_of_its_textures() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let texture = Texture::new_with_format(&mut cx, crate::texture::TextureFormat::Unknown);
+        let [dropped_list, _live_list] = [(); 2].map(|_| {
+            let list = DrawList::new(&mut cx);
+            let mut call = test_draw_call(1);
+            call.texture_slots[0] = Some(texture.clone());
+            let items = &mut cx.draw_lists[list.id()].draw_items;
+            items.push_item(1, CxDrawKind::DrawCall(call));
+            items.finish_recording();
+            list
+        });
+        drop(dropped_list);
+        assert_eq!(texture.readers(), 3);
+        cx.draw_lists.release_bindings_of_dropped_lists();
+        // The other list still draws it.
+        assert_eq!(texture.readers(), 2);
     }
 
     #[test]
