@@ -3,7 +3,7 @@ use {
         cx_draw::CxDraw,
         draw_list_2d::DrawList2d,
         makepad_math::{Rect, Vec2Index, Vec2d},
-        makepad_platform::{DrawListId, DrawPassId, LiveId},
+        makepad_platform::{Area, DrawListId, DrawPassId, LiveId},
         makepad_script::ScriptNew,
         turtle::{AlignEntry, FinishedRow, FinishedWalk, Layout, Turtle, Walk},
     },
@@ -40,6 +40,17 @@ pub struct Cx2d<'a, 'b> {
     /// pass (even though they draw while the body is open) and must look
     /// exactly as they do with the mode off.
     pub sploded_scene: Option<DrawPassId>,
+    /// See [`Self::redraw_if_moved()`].
+    reused_draw_lists: Vec<ReusedDrawList>,
+}
+
+/// A draw list that's shown again without being redrawn.
+struct ReusedDrawList {
+    draw_list_id: DrawListId,
+    /// The area of what was drawn into the draw list.
+    drawn_area: Area,
+    /// The area that it's shown in now.
+    shown_area: Area,
 }
 
 // Owned by the drawing context, so separate contexts and nested Cx2d draws
@@ -60,6 +71,7 @@ struct Cx2dScratchPool(Vec<Cx2dScratch>);
 
 impl Drop for Cx2d<'_, '_> {
     fn drop(&mut self) {
+        self.redraw_moved_draw_lists();
         self.turtles.clear();
         self.finished_rows.clear();
         self.finished_walks.clear();
@@ -237,6 +249,7 @@ impl<'a, 'b> Cx2d<'a, 'b> {
             sploded_hairline: None,
             sploded_hairline_seen: scratch.sploded_hairline_seen,
             sploded_scene: None,
+            reused_draw_lists: Vec::new(),
         }
     }
 
@@ -381,6 +394,29 @@ impl<'a, 'b> Cx2d<'a, 'b> {
         }
         self.draw_event
             .draw_list_will_redraw(self, draw_list_2d.draw_list.id())
+    }
+
+    /// Redraws the given draw list in the next frame if it ends up in another place than it was drawn in.
+    ///
+    /// Call this when you show a draw list again without redrawing it. [`Self::will_redraw()`] only knows where
+    /// it starts out, and the turtles around it can still move it. That doesn't move what was drawn into it earlier,
+    /// which may also have been clipped in its old place.
+    pub fn redraw_if_moved(&mut self, draw_list_id: DrawListId, drawn_area: Area, shown_area: Area) {
+        self.reused_draw_lists.push(ReusedDrawList { draw_list_id, drawn_area, shown_area });
+    }
+
+    /// Does what [`Self::redraw_if_moved()`] asked for, at the end of the draw, when nothing moves anymore.
+    fn redraw_moved_draw_lists(&mut self) {
+        /// Anything less is a rounding error, and too small to see.
+        const MIN_MOVE: f64 = 0.1;
+        for ReusedDrawList { draw_list_id, drawn_area, shown_area } in std::mem::take(&mut self.reused_draw_lists) {
+            if drawn_area.is_valid(self) && shown_area.is_valid(self) {
+                let moved_by = shown_area.rect(self).pos - drawn_area.rect(self).pos;
+                if moved_by.x.abs() > MIN_MOVE || moved_by.y.abs() > MIN_MOVE {
+                    self.redraw_list_in_draw(draw_list_id);
+                }
+            }
+        }
     }
 
     pub fn will_redraw_check_axis(

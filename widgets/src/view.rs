@@ -182,6 +182,8 @@ struct ViewTextureCache {
     pass: DrawPass,
     _depth_texture: Texture,
     color_texture: Texture,
+    /// The area of what we last drew into the texture.
+    content_area: Area,
 }
 
 /// Frozen cached framebuffer, including the pass and attachments that own it.
@@ -632,6 +634,7 @@ mod contextual_size_tests {
             pass,
             _depth_texture: Texture::new(&mut cx),
             color_texture: texture,
+            content_area: Area::Empty,
         });
 
         cx.passes[pass_id].paint_dirty = true;
@@ -1174,6 +1177,11 @@ impl Widget for View {
                             } else {*/
                             cx.set_pass_area(&texture_cache.pass, self.area);
                             //}
+                            cx.redraw_if_moved(
+                                self.draw_list.as_ref().unwrap().id(),
+                                texture_cache.content_area,
+                                self.area,
+                            );
                             // The cache hit still consumes the texture: keep
                             // the pass attached, or a repaint of the cached
                             // subtree (an animated child, `repaint`) would find
@@ -1188,6 +1196,7 @@ impl Widget for View {
                             pass: DrawPass::new(cx),
                             _depth_texture: Texture::new(cx),
                             color_texture: Texture::new(cx),
+                            content_area: Area::Empty,
                         });
                         let texture_cache = self.texture_cache.as_mut().unwrap();
                         //cache.pass.set_depth_texture(cx, &cache.depth_texture, PassClearDepth::ClearWith(1.0));
@@ -1318,6 +1327,7 @@ impl Widget for View {
 
                     if self.optimize.is_texture() {
                         let texture_cache = self.texture_cache.as_mut().unwrap();
+                        texture_cache.content_area = self.area;
                         cx.end_pass(&texture_cache.pass);
                         /*if cache.pass.id_equals(4){
                             self.draw_bg.draw_vars.set_uniform(cx, id!(marked),&[1.0]);
