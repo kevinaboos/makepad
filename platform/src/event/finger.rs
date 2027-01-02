@@ -554,6 +554,9 @@ impl ScriptHook for Inset {
 pub const TAP_COUNT_TIME: f64 = 0.5;
 pub const TAP_COUNT_DISTANCE: f64 = 5.0;
 
+/// How far apart both taps of a double tap can be, as on Android, since a finger rarely hits the same spot twice.
+const DOUBLE_TAP_DISTANCE: f64 = 100.0;
+
 #[derive(Clone, Debug, Default, Eq, Hash, Copy, PartialEq, FromLiveId)]
 pub struct DigitId(pub LiveId);
 
@@ -582,6 +585,8 @@ pub struct CxDigitTap {
     digit_id: DigitId,
     last_pos: Vec2d,
     last_time: f64,
+    /// The mouse button of the last press, or `None` if it was a finger's.
+    last_button: Option<MouseButton>,
     count: u32,
 }
 
@@ -601,6 +606,84 @@ pub struct SweepLock {
 impl SweepLock {
     pub fn is_active(&self) -> bool {
         self.owner.get()
+    }
+}
+
+/// The click or tap that opened something, like a dialog, pane, or menu.
+///
+/// Many people double-click things that only need one click. Their first click already opens the dialog,
+/// so their second one would press whatever is under it now, or close the dialog again right away.
+///
+/// Create this when something opens, and have it ignore every event that [`Self::takes`]. `Modal` already does this.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct OpeningClick {
+    /// The latest press that belongs to this click, or `None` once there was another one.
+    last_press: Option<Press>,
+}
+
+/// A press of a mouse button, or of a finger if there's no `button`.
+#[derive(Clone, Copy, Debug)]
+struct Press {
+    abs: Vec2d,
+    time: f64,
+    button: Option<MouseButton>,
+}
+
+impl Press {
+    /// Whether `next` comes right after this press in the same double-click or double tap.
+    fn is_followed_by(&self, next: &Press) -> bool {
+        let max_distance = if self.button.is_some() { TAP_COUNT_DISTANCE } else { DOUBLE_TAP_DISTANCE };
+        next.button == self.button
+            && next.time - self.time < TAP_COUNT_TIME
+            && next.abs.distance(&self.abs) < max_distance
+    }
+}
+
+impl OpeningClick {
+    /// Takes the last press as the one that opened something, so call this as it opens.
+    pub fn new(cx: &Cx) -> Self {
+        let tap = &cx.fingers.tap;
+        Self {
+            last_press: Some(Press {
+                abs: tap.last_pos,
+                time: tap.last_time,
+                button: tap.last_button,
+            }),
+        }
+    }
+
+    /// Returns whether `event` is another press of this click, like the second one of a double-click.
+    ///
+    /// If so, nothing behind what opened gets that press either, given its `area`, and the key focus stays where it is.
+    pub fn takes(&mut self, cx: &mut Cx, event: &Event, area: Area) -> bool {
+        match event {
+            Event::MouseDown(e) => {
+                let press = Press { abs: e.abs, time: e.time, button: Some(e.button) };
+                self.takes_press(cx, press, live_id!(mouse).into(), &e.handled, area)
+            }
+            Event::TouchUpdate(e) => {
+                let mut takes = false;
+                for touch in e.touches.iter().filter(|touch| touch.state == TouchState::Start) {
+                    let press = Press { abs: touch.abs, time: e.time, button: None };
+                    takes |= self.takes_press(cx, press, live_id_num!(touch, touch.uid).into(), &touch.handled, area);
+                }
+                takes
+            }
+            _ => false,
+        }
+    }
+
+    fn takes_press(&mut self, cx: &mut Cx, press: Press, digit_id: DigitId, handled: &Cell<Area>, area: Area) -> bool {
+        // Any other press ends this click, so one that comes right after that isn't part of it.
+        self.last_press = self.last_press.filter(|last_press| last_press.is_followed_by(&press)).map(|_| press);
+        if self.last_press.is_none() {
+            return false;
+        }
+        if handled.get().is_empty() {
+            handled.set(area);
+        }
+        cx.fingers.mark_press_as_keeping_key_focus(digit_id);
+        true
     }
 }
 
@@ -1055,6 +1138,8 @@ impl CxFingers {
         }
         self.tap.last_pos = pos;
         self.tap.last_time = time;
+        // If this is a mouse's press, `mouse_down()` sets its button right after this.
+        self.tap.last_button = None;
         return self.tap.count;
     }
 
@@ -1095,6 +1180,7 @@ impl CxFingers {
     }
 
     pub(crate) fn mouse_down(&mut self, button: MouseButton, window_id: WindowId) {
+        self.tap.last_button = Some(button);
         if self.first_mouse_button.is_none() {
             self.first_mouse_button = Some((button, window_id));
         }

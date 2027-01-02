@@ -232,6 +232,7 @@ pub use {
             StorageResponsesEvent,
             NextFrame,
             NextFrameEvent,
+            OpeningClick,
             PinchEvent,
             PinchPhase,
             QuitReason,
