@@ -147,6 +147,8 @@ enum ListDrawState {
     Up {
         index: usize,
         pos: f64,
+        /// Where we draw the item, see [`PortalList::expected_start()`].
+        start: f64,
         /// Where the last drawn item in the range ends, if drawing down ran out of items.
         ///
         /// That usually means the list ends above the bottom of the viewport. `end()` then moves
@@ -1561,9 +1563,11 @@ impl PortalList {
                                     .filter(|item| item.index < self.range_end)
                                     .fold(self.first_scroll, |pos, item| pos + item.size.index(vi))
                             });
+                            let start = self.expected_start(above, self.first_scroll, list_bottom, viewport.size.index(vi));
                             self.draw_state.set(ListDrawState::Up {
                                 index: above,
                                 pos: self.first_scroll,
+                                start,
                                 list_bottom,
                                 viewport,
                             });
@@ -1571,7 +1575,7 @@ impl PortalList {
                                 Vec2Index::Y => {
                                     cx.begin_turtle(
                                         Walk {
-                                            abs_pos: Some(dvec2(viewport.pos.x, viewport.pos.y)),
+                                            abs_pos: Some(dvec2(viewport.pos.x, viewport.pos.y + start)),
                                             margin: Default::default(),
                                             width: Size::fill(),
                                             height: Size::fit(),
@@ -1583,7 +1587,7 @@ impl PortalList {
                                 Vec2Index::X => {
                                     cx.begin_turtle(
                                         Walk {
-                                            abs_pos: Some(dvec2(viewport.pos.x, viewport.pos.y)),
+                                            abs_pos: Some(dvec2(viewport.pos.x + start, viewport.pos.y)),
                                             margin: Default::default(),
                                             width: Size::fit(),
                                             height: Size::fill(),
@@ -1650,6 +1654,7 @@ impl PortalList {
                 ListDrawState::Up {
                     index,
                     pos,
+                    start,
                     list_bottom,
                     viewport,
                 } => {
@@ -1659,7 +1664,7 @@ impl PortalList {
                     self.draw_align_list.push(AlignItem {
                         align_range,
                         size: rect.size,
-                        shift: 0.0,
+                        shift: start,
                         index,
                     });
                     if index == self.range_start {
@@ -1729,10 +1734,13 @@ impl PortalList {
                     }
 
                     let above = self.prev_drawn_before(index);
+                    let pos = pos - rect.size.index(vi);
+                    let start = self.expected_start(above, pos, list_bottom, viewport.size.index(vi));
                     self.draw_state.set(ListDrawState::Up {
                         index: above,
+                        start,
                         list_bottom,
-                        pos: pos - rect.size.index(vi),
+                        pos,
                         viewport,
                     });
 
@@ -1740,7 +1748,7 @@ impl PortalList {
                     match vi {
                         Vec2Index::Y => cx.begin_turtle(
                             Walk {
-                                abs_pos: Some(dvec2(viewport.pos.x, viewport.pos.y)),
+                                abs_pos: Some(dvec2(viewport.pos.x, viewport.pos.y + start)),
                                 margin: Default::default(),
                                 width: Size::fill(),
                                 height: Size::fit(),
@@ -1750,7 +1758,7 @@ impl PortalList {
                         ),
                         Vec2Index::X => cx.begin_turtle(
                             Walk {
-                                abs_pos: Some(dvec2(viewport.pos.x, viewport.pos.y)),
+                                abs_pos: Some(dvec2(viewport.pos.x + start, viewport.pos.y)),
                                 margin: Default::default(),
                                 width: Size::fit(),
                                 height: Size::fill(),
@@ -2376,6 +2384,18 @@ impl PortalList {
     /// item in the range.
     fn prev_drawn_before(&self, index: usize) -> usize {
         self.skipped.prev_unskipped_before(index).max(self.range_start)
+    }
+
+    /// Returns where to draw the item at `index` along the list, if the item after it starts at `next_start`.
+    ///
+    /// We only know how large an item is once it's drawn, so this expects it to be as large as last time,
+    /// and `end()` moves it if it isn't. We could also draw every item above in the same place and move it later,
+    /// but then cached views in it can't tell that they'll end up in a new place, so they wouldn't redraw.
+    fn expected_start(&self, index: usize, next_start: f64, list_bottom: Option<f64>, viewport_size: f64) -> f64 {
+        let size = self.height_tree.as_ref().map_or(0.0, |tree| tree.point_query(index - self.range_start));
+        // `end()` moves everything down by this much if the list ends above the bottom of the viewport.
+        let moved_down = list_bottom.map_or(0.0, |bottom| (viewport_size - bottom).max(0.0));
+        next_start + moved_down - size
     }
 
     /// Sets the first visible item and scroll offset.
