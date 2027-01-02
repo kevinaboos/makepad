@@ -589,13 +589,15 @@ extern "C" {
 
     pub fn XDefineCursor(arg1: *mut Display, arg2: Window, arg3: Cursor) -> c_int;
     pub fn XFreeCursor(arg1: *mut Display, arg2: Cursor) -> c_int;
-    pub fn XLookupString(
-        arg1: *mut XKeyEvent,
-        arg2: *mut c_char,
-        arg3: c_int,
-        arg4: *mut KeySym,
-        arg5: *mut XComposeStatus,
+    pub fn XkbLookupKeySym(
+        arg1: *mut Display,
+        arg2: c_uchar,
+        arg3: c_uint,
+        arg4: *mut c_uint,
+        arg5: *mut KeySym,
     ) -> c_int;
+    pub fn XkbKeycodeToKeysym(arg1: *mut Display, arg2: c_uchar, arg3: c_int, arg4: c_int)
+        -> KeySym;
 }
 
 #[repr(C)]

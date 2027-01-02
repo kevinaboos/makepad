@@ -316,8 +316,8 @@ struct KeyRepeatState {
     ///
     /// A key's release is matched to its press by this code, not by `key_code`,
     /// because `key_code` comes from the key's keysym, which depends on the modifiers.
-    /// E.g., Shift+Minus gives `underscore` (`KeyCode::Unknown`), but if Shift is
-    /// released before Minus, the release gives `minus` (`KeyCode::Minus`).
+    /// E.g., Shift+0 on a German keyboard gives `equal` (`KeyCode::Equals`), but if Shift is
+    /// released before 0, the release gives `0` (`KeyCode::Key0`).
     key: u32,
     key_code: KeyCode,
     text: String,
