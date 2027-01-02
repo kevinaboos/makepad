@@ -18,6 +18,8 @@ pub enum CxScriptResourceData {
     NotLoaded,
     Loading,
     Loaded(Rc<Vec<u8>>),
+    /// A font file that's mapped into memory, see [`Cx::load_font_resource_by_path()`].
+    Mapped(SharedBytes),
     Error(String),
 }
 
@@ -37,7 +39,7 @@ pub struct CxScriptResource {
 }
 
 impl CxScriptResource {
-    /// Bytes held by this resource once loaded; 0 while pending or failed.
+    /// Bytes held by this resource once loaded; 0 while pending or failed, or if it's mapped.
     pub fn loaded_len(&self) -> usize {
         match &self.data {
             CxScriptResourceData::Loaded(data) => data.len(),
@@ -139,8 +141,10 @@ impl CxScriptResources {
     pub fn get_data(&self, heap_key: usize, handle: ScriptHandle) -> Option<Rc<Vec<u8>>> {
         let resources = self.resources.borrow();
         if let Some(res) = resources.iter().find(|v| v.has_handle(heap_key, handle)) {
-            if let CxScriptResourceData::Loaded(data) = &res.data {
-                return Some(data.clone());
+            match &res.data {
+                CxScriptResourceData::Loaded(data) => return Some(data.clone()),
+                CxScriptResourceData::Mapped(data) => return Some(Rc::new(data.as_slice().to_vec())),
+                _ => {}
             }
         }
         None
@@ -474,6 +478,42 @@ impl Cx {
         self.load_script_resource_by_path(&path);
     }
 
+    /// Loads a font, which [`Cx::get_resource_font_bytes_by_path()`] then returns.
+    ///
+    /// On Linux, this maps its file into memory instead of reading it. Text usually needs only
+    /// a small part of a big font like one for Chinese or emojis, so that saves a lot of memory,
+    /// and it doesn't block the UI thread while a whole font is copied.
+    pub fn load_font_resource_by_path(&mut self, path: &str) {
+        #[cfg(target_os = "linux")]
+        self.map_script_resource(path);
+        // This does nothing if we mapped it.
+        self.load_script_resource_by_path(path);
+    }
+
+    /// Maps the file of a resource that isn't loaded yet, if it has one.
+    #[cfg(target_os = "linux")]
+    fn map_script_resource(&mut self, path: &str) {
+        let mut resources = self.script_data.resources.resources.borrow_mut();
+        let Some(res) = resources.iter_mut().find(|res| res.abs_path == path) else { return };
+        let dependency_path = res.dependency_path.as_deref();
+        if !matches!(res.data, CxScriptResourceData::NotLoaded)
+            || dependency_path.is_some_and(|dep_path| self.get_dependency(dep_path).is_ok())
+        {
+            return;
+        }
+        let mapped = match (&self.package_root, dependency_path) {
+            (Some(root), Some(dep_path)) => crate::os::cx_native::map_file_cwd_or_exe_relative(
+                &self.package_paths,
+                format!("{root}/{dep_path}"),
+            ),
+            (Some(_), None) => None,
+            (None, _) => SharedBytes::from_file_mmap_or_read(&res.abs_path).ok(),
+        };
+        if let Some(data) = mapped {
+            res.data = CxScriptResourceData::Mapped(data);
+        }
+    }
+
     /// Load a resource whose identity was resolved in its owning script heap.
     pub fn load_script_resource_by_path(&mut self, path: &str) {
         #[cfg(target_arch = "wasm32")]
@@ -506,7 +546,7 @@ impl Cx {
                 .collect::<Vec<_>>()
         };
         for path in paths {
-            self.load_script_resource_by_path(&path);
+            self.load_font_resource_by_path(&path);
         }
     }
 
@@ -642,6 +682,50 @@ mod tests {
         assert_eq!(resources.path_for_handle(3, handle).as_deref(), Some("font.ttf"));
         resources.gc_heaps(&[3]);
         assert!(resources.resources.borrow().is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_font_is_mapped_inside_and_outside_of_a_package() {
+        use super::*;
+        let widgets = concat!(env!("CARGO_MANIFEST_DIR"), "/../widgets");
+        let font = "resources/IBMPlexSans-Text.ttf";
+        let expected = std::fs::read(format!("{widgets}/{font}")).unwrap();
+        for (abs_path, package_root) in [
+            (format!("{widgets}/{font}"), None),
+            // A package's fonts aren't where they were when it was built.
+            ("/where/it/was/built/font.ttf".to_string(), Some(widgets.to_string())),
+        ] {
+            let mut cx = Cx::new(Box::new(|_, _| {}));
+            cx.package_root = package_root;
+            cx.script_data.resources.insert_resource(1, CxScriptResource {
+                abs_path: abs_path.clone(), dependency_path: Some(font.into()), web_url: None,
+                data: CxScriptResourceData::NotLoaded, handles: vec![(1, ScriptHandle::ZERO)],
+            });
+            cx.load_font_resource_by_path(&abs_path);
+            let bytes = cx.get_resource_font_bytes_by_path(&abs_path).unwrap();
+            assert!(matches!(bytes, SharedBytes::Mapped(_)));
+            assert_eq!(bytes.as_slice(), expected);
+            // It can still be used like any other resource.
+            assert_eq!(*cx.get_resource(1, ScriptHandle::ZERO).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn a_missing_font_is_an_error() {
+        use super::*;
+        let path = "/this/font/does/not/exist.ttf";
+        for package_root in [None, Some("/neither/does/this/package".to_string())] {
+            let mut cx = Cx::new(Box::new(|_, _| {}));
+            cx.package_root = package_root;
+            cx.script_data.resources.insert_resource(1, CxScriptResource {
+                abs_path: path.into(), dependency_path: Some("crate/resources/font.ttf".into()), web_url: None,
+                data: CxScriptResourceData::NotLoaded, handles: vec![(1, ScriptHandle::ZERO)],
+            });
+            cx.load_font_resource_by_path(path);
+            assert!(cx.script_data.resources.resources.borrow()[0].is_error());
+            assert!(cx.get_resource_font_bytes_by_path(path).is_none());
+        }
     }
 
     #[test]

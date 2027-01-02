@@ -90,6 +90,17 @@ fn source_resource_path(
     Some(resolved)
 }
 
+/// Where a file at `path` can be, in the order in which to look for it: in the package map,
+/// in the working directory, or in the executable's directory.
+fn cwd_or_exe_relative_paths(
+    packages: &std::collections::HashMap<String, PathBuf>,
+    path: &Path,
+) -> impl Iterator<Item = PathBuf> {
+    [source_resource_path(packages, path), Some(path.to_path_buf()), exe_relative_path(path)]
+        .into_iter()
+        .flatten()
+}
+
 /// Reads a file at `path`, falling back to the same path resolved against the executable's
 /// directory. Returns `None` when neither location holds a readable file.
 pub fn read_file_cwd_or_exe_relative(
@@ -101,9 +112,17 @@ pub fn read_file_cwd_or_exe_relative(
         File::open(path).ok()?.read_to_end(&mut buffer).ok()?;
         Some(buffer)
     }
-    let path = path.as_ref();
-    source_resource_path(packages, path).and_then(|p| read(&p))
-        .or_else(|| read(path)).or_else(|| read(&exe_relative_path(path)?))
+    cwd_or_exe_relative_paths(packages, path.as_ref()).find_map(|path| read(&path))
+}
+
+/// Like [`read_file_cwd_or_exe_relative()`], but maps the file into memory if possible.
+#[cfg(target_os = "linux")]
+pub(crate) fn map_file_cwd_or_exe_relative(
+    packages: &std::collections::HashMap<String, PathBuf>,
+    path: impl AsRef<Path>,
+) -> Option<crate::SharedBytes> {
+    cwd_or_exe_relative_paths(packages, path.as_ref())
+        .find_map(|path| crate::SharedBytes::from_file_mmap_or_read(path).ok())
 }
 
 // lets start a websocket thread

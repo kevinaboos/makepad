@@ -3696,7 +3696,7 @@ impl FontFamily {
                 .collect::<Vec<_>>()
         };
         for path in handles {
-            cx.load_script_resource_by_path(path);
+            cx.load_font_resource_by_path(path);
         }
         if fonts.borrow().is_font_family_complete(family_id, expected_member_count) {
             return fonts;
@@ -3725,7 +3725,7 @@ impl FontFamily {
             return;
         }
         for path in handles {
-            cx.load_script_resource_by_path(path);
+            cx.load_font_resource_by_path(path);
         }
 
         self.update_font_definitions(cx, &mut fonts.borrow_mut());

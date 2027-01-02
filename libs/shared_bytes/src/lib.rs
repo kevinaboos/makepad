@@ -59,6 +59,11 @@ impl SharedBytes {
         }
     }
 
+    /// Maps a file into memory, so that only the parts of it that are used take up memory.
+    /// If it can't be mapped, this reads it instead.
+    ///
+    /// On Linux, the system also starts to load the whole file into its cache, so that using
+    /// another part of it later on doesn't have to wait for the disk.
     pub fn from_file_mmap_or_read(path: impl AsRef<Path>) -> io::Result<Self> {
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -224,6 +229,8 @@ mod os {
             offset: OffT,
         ) -> *mut c_void;
         fn munmap(addr: *mut c_void, length: usize) -> c_int;
+        #[cfg(target_os = "linux")]
+        fn madvise(addr: *mut c_void, length: usize, advice: c_int) -> c_int;
     }
 
     pub struct MappedBytesInner {
@@ -246,10 +253,27 @@ mod os {
             if ptr == MAP_FAILED {
                 return Err(io::Error::last_os_error());
             }
-            Ok(Self {
+            let mapped = Self {
                 ptr: ptr.cast::<u8>(),
                 len,
-            })
+            };
+            #[cfg(target_os = "linux")]
+            mapped.load_in_background();
+            Ok(mapped)
+        }
+
+        /// Has the system load the whole file into its cache, without waiting for that.
+        #[cfg(target_os = "linux")]
+        fn load_in_background(&self) {
+            const MADV_WILLNEED: c_int = 3;
+            // One call only loads as much as the disk's read-ahead limit, which is 128 KB by default.
+            const STEP: usize = 128 * 1024;
+            for step in self.as_slice().chunks(STEP) {
+                // This is only a hint, so it doesn't matter if it fails.
+                let _ = unsafe {
+                    madvise(step.as_ptr().cast_mut().cast::<c_void>(), step.len(), MADV_WILLNEED)
+                };
+            }
         }
 
         pub fn as_slice(&self) -> &[u8] {

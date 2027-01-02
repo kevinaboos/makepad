@@ -1039,8 +1039,9 @@ impl Cx {
 
     /// Get resource data intended for font parsing.
     ///
-    /// This reads local file-backed resources directly, then falls back to
-    /// already-loaded resource bytes (required for wasm/network-backed assets).
+    /// This returns the font's file if it's already mapped. Otherwise it reads local
+    /// file-backed resources directly, then falls back to already-loaded resource bytes
+    /// (required for wasm/network-backed assets).
     pub fn get_resource_font_bytes(&mut self, heap_key: usize, handle: ScriptHandle) -> Option<SharedBytes> {
         let path = self.get_resource_abs_path(heap_key, handle)?;
         self.get_resource_font_bytes_by_path(&path)
@@ -1049,11 +1050,15 @@ impl Cx {
     /// Font identity captured in its owning script heap. A local handle alone
     /// cannot identify a resource once a draw object leaves that heap.
     pub fn get_resource_font_bytes_by_path(&self, path: &str) -> Option<SharedBytes> {
+        let resources = self.script_data.resources.resources.borrow();
+        let res = resources.iter().find(|res| res.abs_path == path);
+        if let Some(crate::script::res::CxScriptResourceData::Mapped(bytes)) = res.map(|res| &res.data) {
+            return Some(bytes.clone());
+        }
         if let Ok(bytes) = SharedBytes::from_file_mmap_or_read(path) {
             return Some(bytes);
         }
-        let resources = self.script_data.resources.resources.borrow();
-        let res = resources.iter().find(|res| res.abs_path == path)?;
+        let res = res?;
         if let crate::script::res::CxScriptResourceData::Loaded(data) = &res.data {
             return Some(SharedBytes::from_owned(data.clone()));
         }
